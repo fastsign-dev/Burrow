@@ -57,6 +57,8 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
     h.codeLength = (sliceLength + 15) / 16 * 16;
     h.firstData = UINT64_MAX;
     auto note = [&](uint32_t off, uint32_t size) { if (off && size && off < h.firstData) h.firstData = off; };
+    uint64_t used = 0;   // where the last thing the header points at ends, the signature aside
+    auto uses = [&](uint32_t off, uint64_t size) { if (off && size) used = std::max(used, off + size); };
     size_t at = h.headerSize();
     for (uint32_t i = 0; i < h.ncmds; i++) {
         if (at + 8 > end) throw Unsupported("load command " + std::to_string(i) + " runs past the load command area");
@@ -70,6 +72,7 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
             uint32_t nsects = le32(c + (wide ? 64 : 48));
             if ((uint64_t)nsects * each > size - base) throw Unsupported("a segment load command is damaged");
             const bool text = !strncmp("__TEXT", (const char*)c + 8, 16);
+            if (strncmp("__LINKEDIT", (const char*)c + 8, 16)) uses(le32(c + (wide ? 40 : 32)), le32(c + (wide ? 48 : 36)));
             if (!text) note(le32(c + (wide ? 40 : 32)), le32(c + (wide ? 48 : 36)));
             for (uint32_t j = 0; j < nsects; j++) {
                 const uint8_t* s = c + base + each * j;
@@ -95,11 +98,22 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
             h.signatureCommand = (uint32_t)at;
             h.codeLength = le32(c + 8);
             h.signatureEnd = h.codeLength + le32(c + 12);
+        } else if (cmd == 0x2 && size >= 24) {
+            uses(le32(c + 8), le32(c + 12) * (h.is64 ? 16ull : 12ull));
+            uses(le32(c + 16), le32(c + 20));
+        } else if (cmd == 0xb && size >= 80) {
+            uses(le32(c + 56), le32(c + 60) * 4ull);
+        } else if ((cmd == 0x22 || cmd == 0x80000022) && size >= 48) {
+            for (int k = 8; k < 48; k += 8) uses(le32(c + k), le32(c + k + 4));
+        } else if ((cmd == 0x1e || cmd == 0x26 || cmd == 0x29 || cmd == 0x2b || cmd == 0x2e || cmd == 0x80000033 || cmd == 0x80000034) && size >= 16) {
+            uses(le32(c + 8), le32(c + 12));
         }
         at += size;
     }
     if (at != end) throw Unsupported("its load commands don't add up to their size");
     if (h.codeLength < end) throw Unsupported("its code signature starts inside its header");
+    // A new signature would overwrite it.
+    if (h.hasSignature && used > h.codeLength) throw Unsupported("its code signature starts before its data ends");
     return h;
 }
 

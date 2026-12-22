@@ -406,6 +406,8 @@ void Signing::findBundles()
         if (i >= 0 && nodes[i].type != Entry::FOLDER) throw Unsupported("isn't a folder", folder);
         i = find(seal);
         if (i >= 0 && nodes[i].type != Entry::FILE) throw Unsupported("isn't a file", seal);
+        // The classic path signs it as code first, then writes over it.
+        if (i >= 0 && nodes[i].entry->machMagic) throw Unsupported("has code for an old seal", seal);
     }
     std::set<std::string> seals;
     for (auto& f : found) seals.insert(f.path + "/_CodeSignature/CodeResources");
