@@ -4,6 +4,7 @@
 #include "../upstream/common/mach-o.h"
 #include "../upstream/signing.h"
 #include <cstring>
+#include <ctime>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
@@ -139,6 +140,25 @@ void Identity::refresh()
     std::shared_ptr<const Template> made;
     if (makeTemplate(*t)) made = t;
     std::atomic_store(&template_, made);
+    refreshes_++;
+    made_ = (int64_t)time(nullptr);
+}
+
+void Identity::refreshAfter(double seconds)
+{
+    const int64_t age = (int64_t)time(nullptr) - made_.load();
+    if (age < 0 || age >= seconds) refresh();
+}
+
+uint64_t Identity::next()
+{
+    static std::atomic<uint64_t> n{0};
+    return ++n;
+}
+
+std::string Identity::stamp() const
+{
+    return std::to_string(number_) + "." + std::to_string(refreshes_.load());
 }
 
 std::string Identity::cms(const std::string& cd) const

@@ -5,6 +5,7 @@
 //     --warm            wait until the IPA is hashed before signing (as when it was hashed on import)
 //     --no-write        read the result without writing it
 //     --keep-slack      leave old signature bytes behind the new signature, as the classic signer does
+//     --again           let repeats reuse signatures, as when an app was signed ahead of the tap
 //     --repeat N        sign again N times from the same opened IPA
 #include "../../FastSign/Sources/ZSign/flash/ipa.h"
 #include <chrono>
@@ -23,13 +24,14 @@ int main(int argc, char** argv)
     if (argc < 6) return 64;
     std::map<std::string, std::string> ent;
     std::vector<std::string> remove;
-    bool slack = false, warm = false, write = true;
+    bool slack = false, warm = false, write = true, again = false;
     int repeat = 0;
     for (int i = 6; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--warm") warm = true;
         else if (a == "--keep-slack") slack = true;
         else if (a == "--no-write") write = false;
+        else if (a == "--again") again = true;
         else if (a == "--repeat" && i + 1 < argc) repeat = atoi(argv[++i]);
         else if (a == "--remove" && i + 1 < argc) remove.push_back(argv[++i]);
         else if (a == "--ent" && i + 1 < argc) { std::string v = argv[++i]; size_t e = v.find('='); ent[v.substr(0, e)] = slurp(v.c_str() + e + 1); }
@@ -59,7 +61,7 @@ int main(int argc, char** argv)
             std::string app;
             for (auto& e : source->entries) if (app.empty() && e->path.size() > 12) { size_t s = e->path.find('/', 8); std::string p = e->path.substr(0, s); if (p.size() > 12 && !p.compare(p.size() - 4, 4, ".app")) app = p; }
             for (auto& p : remove) q.edits.removed.insert(app + "/" + p);
-            id->refresh();
+            if (again) id->refreshAfter(600); else id->refresh();
             Signing s(*source, q);
             double b = now();
             Ipa ipa(s);

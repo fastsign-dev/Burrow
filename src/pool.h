@@ -16,7 +16,8 @@ public:
     ~Pool() { stop(); }
     void stop();                                               // runs what is queued, then joins
     void add(uint64_t priority, std::function<void()> task);   // higher runs first
-    // Runs f(0..n-1) on the pool and the calling thread; returns when all are done. Not for use inside a task.
+    // Runs f(0..n-1) on the pool and the calling thread; returns when all are done. `f` must not wait or throw. A task
+    // may call this: it does the work itself when no other thread is free.
     void each(size_t n, const std::function<void(size_t)>& f, uint64_t priority = ~0ull);
     unsigned size() const { return (unsigned)threads_.size(); }
 

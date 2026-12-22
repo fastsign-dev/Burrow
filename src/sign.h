@@ -92,6 +92,7 @@ public:
     void readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n);
 
 private:
+    void merge(std::vector<Node> more);
     void collect();
     void findBundles();
     void findMachs();
@@ -104,6 +105,8 @@ private:
     size_t blobSize(const std::string& identifier, bool executable, const std::string& entitlements, bool sealed, uint64_t codeLength) const;
     std::string blob(MachOutput& m, size_t slice, const std::string* resources);
     void finishMach(int i);
+    void machDone(int i);
+    std::string signingKey(const MachOutput& m, const std::string& resources) const;
     void sealBundle(int b);
     void step(int b);                                            // one thing a bundle waited for is done
     void run(std::function<void()> f);
@@ -111,6 +114,7 @@ private:
 
     Source& source_;
     Request req_;
+    const std::string signer_;
     std::set<std::string> owned_;                                // paths of folders and files that aren't in the source
     std::map<std::string, int> byBundlePath_;
     std::mutex lock_;

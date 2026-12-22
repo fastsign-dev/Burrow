@@ -463,6 +463,9 @@ void Source::index(const std::string& path)
         }
         if (e->type == Entry::FOLDER && byPath.count(e->path)) throw Unsupported("is both a file and a folder", e->path);
     }
+    sorted.reserve(byPath.size());
+    for (auto& f : byPath) sorted.push_back(f.second);
+    for (auto& e : entries) if (e->type == Entry::FOLDER) this->folders.push_back(e.get());
     madvise((void*)map_, (size_t)fileSize, MADV_WILLNEED);
 }
 
@@ -813,13 +816,53 @@ void Source::start()
     }
 }
 
-void Source::add(std::unique_ptr<Entry> entry)
+Entry& Source::add(const std::string& path, const std::string& bytes, uint32_t mode)
 {
+    std::lock_guard<std::mutex> a(addLock_);
+    for (auto& x : extra_) {
+        if (x->path == path && x->mode == mode && x->size == bytes.size() && !memcmp(x->data, bytes.data(), bytes.size())) return *x;
+    }
+    std::unique_ptr<Entry> entry(new Entry);
     Entry& e = *entry;
+    auto held = std::make_shared<std::string>(bytes);
+    e.path = path;
+    e.data = (const uint8_t*)held->data();
+    e.size = e.packed = held->size();
+    e.crc = crc32(0, e.data, held->size());
+    e.owned = held;
+    e.mode = mode;
+    auto old = byPath.find(path);
+    e.dosTime = old == byPath.end() ? 0 : old->second->dosTime;
+    e.dosDate = old == byPath.end() ? (2026 - 1980) << 9 | 1 << 5 | 1 : old->second->dosDate;
+    sniff(e);
+    extra_.push_back(std::move(entry));
     unfinished_++;
-    { std::lock_guard<std::mutex> g(lock_); extra_.push_back(std::move(entry)); }
     auto job = std::make_shared<Job>(*this, e);
     pool.add(job->priority, [job] { job->begin(); });
+    return e;
+}
+
+std::shared_ptr<const Source::Signed> Source::signedBefore(const std::string& key)
+{
+    std::lock_guard<std::mutex> g(lock_);
+    auto it = signed_.find(key);
+    if (it == signed_.end()) return nullptr;
+    it->second->used = round_;
+    return it->second;
+}
+
+void Source::remember(const std::string& key, std::shared_ptr<Signed> r)
+{
+    std::lock_guard<std::mutex> g(lock_);
+    r->used = round_;
+    signed_[key] = std::move(r);
+}
+
+void Source::newRound()
+{
+    std::lock_guard<std::mutex> g(lock_);
+    round_++;
+    for (auto it = signed_.begin(); it != signed_.end();) it = it->second->used < round_ - 3 ? signed_.erase(it) : std::next(it);
 }
 
 void Source::wait(Entry& e)

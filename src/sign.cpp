@@ -120,8 +120,9 @@ std::vector<std::string> likelyHeads(const Entry& e, const Identity* identity)
 
 // ---- What goes into the signed app --------------------------------------------------------------------------------
 
-Signing::Signing(Source& source, Request request) : source_(source), req_(std::move(request))
+Signing::Signing(Source& source, Request request) : source_(source), req_(std::move(request)), signer_(req_.identity->stamp())
 {
+    source_.newRound();
     collect();
     findBundles();
     findMachs();
@@ -141,6 +142,15 @@ int Signing::find(const std::string& path) const
     return it != nodes.end() && *it->path == path ? (int)(it - nodes.begin()) : -1;
 }
 
+void Signing::merge(std::vector<Node> more)
+{
+    auto less = [](const Node& a, const Node& b) { return *a.path < *b.path; };
+    std::sort(more.begin(), more.end(), less);
+    const size_t had = nodes.size();
+    nodes.insert(nodes.end(), more.begin(), more.end());
+    std::inplace_merge(nodes.begin(), nodes.begin() + (long)had, nodes.end(), less);
+}
+
 void Signing::collect()
 {
     const Edits& ed = req_.edits;
@@ -157,22 +167,28 @@ void Signing::collect()
     auto isApp = [](const std::string& p) { return std::count(p.begin(), p.end(), '/') == 1 && endsWith(p, ".app") && p.size() > 12; };
     nodes.reserve(source_.entries.size() + 256);
     std::string lastParent;
-    for (auto& e : source_.entries) {
-        // Folders are kept when everything in them is removed, unless they are removed themselves.
-        std::string parent = parentOf(e->path);
-        if (parent != lastParent) {
-            for (std::string p = parent; !p.empty(); p = parentOf(p)) {
-                if (removed(p)) continue;
-                if (!folders.insert(p).second) break;
-            }
-            lastParent = parent;
+    // Folders are kept when everything in them is removed, unless they are removed themselves.
+    auto keepParents = [&](const std::string& path) {
+        const size_t slash = path.rfind('/');
+        if (slash == std::string::npos || (slash == lastParent.size() && !path.compare(0, slash, lastParent))) return;
+        lastParent.assign(path, 0, slash);
+        for (std::string p = lastParent; !p.empty(); p = parentOf(p)) {
+            if (removed(p)) continue;
+            if (!folders.insert(p).second) break;
         }
+    };
+    for (Entry* e : source_.folders) {
+        keepParents(e->path);
+        if (!removed(e->path) && !ed.files.count(e->path)) folders.insert(e->path);
+    }
+    // Nodes stay sorted by path throughout: these already are, and later ones are merged in.
+    for (Entry* e : source_.sorted) {
+        keepParents(e->path);
         if (removed(e->path) || ed.files.count(e->path)) continue;
-        if (e->type == Entry::FOLDER) { folders.insert(e->path); continue; }
         Node n;
         n.path = &e->path;
         n.type = e->type;
-        n.entry = e.get();
+        n.entry = e;
         if (e->type == Entry::LINK) {
             n.link = &e->link;
             n.mode = S_IFLNK | 0755;
@@ -193,31 +209,22 @@ void Signing::collect()
         if (f != "Payload" && f != app && !isUnder(f, app) && (endsWith(f, ".app") || endsWith(f, ".appex"))) throw Unsupported("has a bundle outside the app", f);
     }
 
+    std::vector<Node> more;
     auto memory = [&](const std::string& path, const std::string& bytes, bool keepMode) {
-        uint32_t mode = 0;
-        std::unique_ptr<Entry> e(new Entry);
-        auto held = std::make_shared<std::string>(bytes);
-        e->path = path;
-        e->data = (const uint8_t*)held->data();
-        e->size = e->packed = held->size();
-        e->crc = crc32(0, e->data, held->size());
-        e->owned = held;
-        e->dosDate = (2026 - 1980) << 9 | 1 << 5 | 1;
         auto old = source_.byPath.find(path);
-        if (old != source_.byPath.end()) { e->dosTime = old->second->dosTime; e->dosDate = old->second->dosDate; if (keepMode) mode = old->second->mode; }
-        e->mode = mode;
-        Source::sniff(*e);
+        const uint32_t mode = keepMode && old != source_.byPath.end() ? old->second->mode : 0;
+        Entry& e = source_.add(path, bytes, mode);
         Node n;
-        n.path = &e->path;
-        n.entry = e.get();
-        n.mode = S_IFREG | (mode ? mode | 0600 : 0644) | (e->machMagic ? 0755 : 0);
-        nodes.push_back(n);
+        n.path = &e.path;
+        n.entry = &e;
+        n.mode = S_IFREG | (mode ? mode | 0600 : 0644) | (e.machMagic ? 0755 : 0);
+        more.push_back(n);
         addParents(path);
-        source_.add(std::move(e));
     };
     const std::string profile = app + "/embedded.mobileprovision";
     for (auto& f : ed.files) if (f.first != profile) memory(f.first, f.second, true);
-    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [&](const Node& n) { return *n.path == profile; }), nodes.end());
+    const int oldProfile = find(profile);
+    if (oldProfile >= 0) nodes.erase(nodes.begin() + oldProfile);
     memory(profile, req_.identity->asset.m_strProvData, false);
 
     for (auto& f : folders) {
@@ -225,15 +232,20 @@ void Signing::collect()
         n.path = &*owned_.insert(f).first;
         n.type = Entry::FOLDER;
         n.mode = S_IFDIR | 0755;
-        nodes.push_back(n);
+        more.push_back(n);
     }
-    std::sort(nodes.begin(), nodes.end(), [](const Node& a, const Node& b) { return *a.path < *b.path; });
+    merge(std::move(more));
     for (size_t i = 1; i < nodes.size(); i++) if (*nodes[i].path == *nodes[i - 1].path) throw Unsupported("is both a file and a folder", *nodes[i].path);
+    std::string checked;
     for (auto& n : nodes) {
         if (n.type == Entry::FOLDER) continue;
         // Nothing may sit inside a file or behind a link.
-        const int parent = find(parentOf(*n.path));
-        if (parent >= 0 && nodes[parent].type != Entry::FOLDER) throw Unsupported("sits inside a file", *n.path);
+        const size_t slash = n.path->rfind('/');
+        if (slash != checked.size() || n.path->compare(0, slash, checked)) {
+            checked.assign(*n.path, 0, slash);
+            const int parent = find(checked);
+            if (parent >= 0 && nodes[parent].type != Entry::FOLDER) throw Unsupported("sits inside a file", *n.path);
+        }
         if (n.type != Entry::LINK) continue;
         if (n.link->front() == '/') throw Unsupported("is a symlink that leaves the app", *n.path);
         if (!n.link->compare(0, 5, "data:") || !n.link->compare(0, 5, "date:")) throw Unsupported("is a symlink with an unusual target", *n.path);
@@ -375,9 +387,8 @@ void Signing::findBundles()
         n.seal = (int)(&f - &found[0]);
         extra.push_back(n);
     }
-    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [&](const Node& n) { return !seals.empty() && endsWith(*n.path, "/CodeResources") && seals.count(*n.path); }), nodes.end());
-    nodes.insert(nodes.end(), extra.begin(), extra.end());
-    std::sort(nodes.begin(), nodes.end(), [](const Node& a, const Node& b) { return *a.path < *b.path; });
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [&](const Node& n) { return endsWith(*n.path, "/CodeResources") && seals.count(*n.path); }), nodes.end());
+    merge(std::move(extra));
 
     for (auto& f : found) {
         byBundlePath_[f.path] = (int)bundles.size();
@@ -462,6 +473,7 @@ void Signing::planMach(MachOutput& m)
             for (size_t k = 0; k < plist.size() && info.infoOffset + k < head.size(); k++) plist[k] = head[(size_t)info.infoOffset + k];
         }
         if (!i) embedded = plist;
+        if (info.encrypted) throw Unsupported("Encrypted (App Store) binary.");
         m.heads.push_back(std::move(head));
         m.infos.push_back(info);
     }
@@ -641,18 +653,22 @@ void Signing::planSeal(int b)
     const size_t at1 = frame.find(none1), at2 = frame.find(none2);
     if (at1 == std::string::npos || at2 != at1 + none1.size()) throw Unsupported("the seal couldn't be laid out");
 
-    std::string& t = x.seal;
-    t.reserve((last - first) * 480 + frame.size());
-    t.assign(frame, 0, at1);
-    auto hole = [&](const char* indent, size_t node, bool sha2) {
-        t += indent;
-        t += "<data>\n";
-        t += indent;
-        x.holes.push_back({(int)node, sha2, t.size()});
-        t.append(sha2 ? 44 : 28, 'A');
-        t += "\n";
-        t += indent;
-        t += "</data>\n";
+    // Written in parts, in parallel: some apps have tens of thousands of files.
+    struct Part {
+        std::string t;
+        std::vector<Bundle::Hole> holes;
+        void hole(const char* indent, size_t node, bool sha2)
+        {
+            t += indent;
+            t += "<data>\n";
+            t += indent;
+            holes.push_back({(int)node, sha2, t.size()});
+            t.append(sha2 ? 44 : 28, 'A');
+            t += "\n";
+            t += indent;
+            t += "</data>\n";
+        }
+        void key(const char* p, size_t n) { t += "\t\t<key>"; escaped(t, p, n); t += "</key>\n"; }
     };
     struct Item { size_t node; const char* key; size_t length; bool optional; };
     std::vector<Item> files, links;
@@ -671,44 +687,70 @@ void Signing::planSeal(int b)
         const char* slash = strrchr(f.key, '/');
         return !strcmp(f.key, "Info.plist") || !strcmp(f.key, "PkgInfo") || !strcmp(slash ? slash + 1 : f.key, ".DS_Store");
     };
-    auto key = [&](const Item& f) { t += "\t\t<key>"; escaped(t, f.key, f.length); t += "</key>\n"; };
-    if (files.empty()) t += none1;
-    else {
-        t += "\t<key>files</key>\n\t<dict>\n";
-        for (const Item& f : files) {
-            key(f);
-            if (f.optional) {
-                t += "\t\t<dict>\n\t\t\t<key>hash</key>\n";
-                hole("\t\t\t", f.node, false);
-                t += "\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t</dict>\n";
-            } else hole("\t\t", f.node, false);
+    constexpr size_t kBlock = 512;
+    const size_t blocks = (files.size() + kBlock - 1) / kBlock;
+    std::vector<Part> parts(2 * blocks + 1);
+    source_.pool.each(2 * blocks, [&](size_t k) {
+        Part& p = parts[k];
+        const size_t from = k % blocks * kBlock, to = std::min(files.size(), from + kBlock);
+        p.t.reserve((to - from) * (k < blocks ? 200 : 320));
+        for (size_t i = from; i < to; i++) {
+            const Item& f = files[i];
+            if (k < blocks) {
+                p.key(f.key, f.length);
+                if (f.optional) {
+                    p.t += "\t\t<dict>\n\t\t\t<key>hash</key>\n";
+                    p.hole("\t\t\t", f.node, false);
+                    p.t += "\t\t\t<key>optional</key>\n\t\t\t<true/>\n\t\t</dict>\n";
+                } else p.hole("\t\t", f.node, false);
+                continue;
+            }
+            if (omitted(f)) continue;
+            p.key(f.key, f.length);
+            p.t += "\t\t<dict>\n\t\t\t<key>hash</key>\n";
+            p.hole("\t\t\t", f.node, false);
+            p.t += "\t\t\t<key>hash2</key>\n";
+            p.hole("\t\t\t", f.node, true);
+            if (f.optional) p.t += "\t\t\t<key>optional</key>\n\t\t\t<true/>\n";
+            p.t += "\t\t</dict>\n";
         }
-        t += "\t</dict>\n";
-    }
-    const size_t before = t.size();
-    t += "\t<key>files2</key>\n\t<dict>\n";
-    const size_t empty = t.size();
-    for (const Item& f : files) {
-        if (omitted(f)) continue;
-        key(f);
-        t += "\t\t<dict>\n\t\t\t<key>hash</key>\n";
-        hole("\t\t\t", f.node, false);
-        t += "\t\t\t<key>hash2</key>\n";
-        hole("\t\t\t", f.node, true);
-        if (f.optional) t += "\t\t\t<key>optional</key>\n\t\t\t<true/>\n";
-        t += "\t\t</dict>\n";
-    }
+    });
+    Part& tail = parts.back();
     for (const Item& f : links) {
         if (omitted(f) || endsWith(f.key, ".lproj/locversion.plist")) continue;
-        key(f);
-        t += "\t\t<dict>\n\t\t\t<key>symlink</key>\n\t\t\t<string>";
+        tail.key(f.key, f.length);
+        tail.t += "\t\t<dict>\n\t\t\t<key>symlink</key>\n\t\t\t<string>";
         const std::string& to = *nodes[f.node].link;
-        escaped(t, to.data(), to.size());
-        t += "</string>\n\t\t</dict>\n";
+        escaped(tail.t, to.data(), to.size());
+        tail.t += "</string>\n\t\t</dict>\n";
     }
-    if (t.size() == empty) { t.resize(before); t += none2; }
-    else t += "\t</dict>\n";
+
+    size_t size1 = 0, size2 = 0;
+    for (size_t k = 0; k < parts.size(); k++) (k < blocks ? size1 : size2) += parts[k].t.size();
+    const std::string open1 = "\t<key>files</key>\n\t<dict>\n", open2 = "\t<key>files2</key>\n\t<dict>\n", close = "\t</dict>\n";
+    std::string& t = x.seal;
+    t.reserve(frame.size() + size1 + size2 + 128);
+    t.assign(frame, 0, at1);
+    std::vector<size_t> starts(parts.size()), holesAt(parts.size());
+    size_t holes = 0;
+    auto place = [&](size_t from, size_t to, size_t size, const std::string& open, const std::string& none) {
+        if (!size) { t += none; return; }
+        t += open;
+        size_t at = t.size();
+        for (size_t k = from; k < to; k++) { starts[k] = at; at += parts[k].t.size(); holesAt[k] = holes; holes += parts[k].holes.size(); }
+        t.resize(at);
+        t += close;
+    };
+    place(0, blocks, size1, open1, none1);
+    place(blocks, parts.size(), size2, open2, none2);
     t.append(frame, at2 + none2.size(), std::string::npos);
+    x.holes.resize(holes);
+    source_.pool.each(parts.size(), [&](size_t k) {
+        Part& p = parts[k];
+        if (p.t.empty()) return;
+        memcpy(&t[starts[k]], p.t.data(), p.t.size());
+        for (size_t i = 0; i < p.holes.size(); i++) { p.holes[i].at += starts[k]; x.holes[holesAt[k] + i] = p.holes[i]; }
+    });
 }
 
 // ---- Hashes and signatures ----------------------------------------------------------------------------------------
@@ -793,14 +835,16 @@ void Signing::step(int b)
 void Signing::sealBundle(int b)
 {
     Bundle& x = *bundles[b];
-    for (const Bundle::Hole& h : x.holes) {
+    const size_t block = 4096;
+    source_.pool.each((x.holes.size() + block - 1) / block, [&](size_t k) { for (size_t i = k * block; i < std::min(x.holes.size(), (k + 1) * block); i++) {
+        const Bundle::Hole& h = x.holes[i];
         const Node& n = nodes[h.node];
         const uint8_t *s1, *s2;
         if (n.mach >= 0) { s1 = machs[n.mach]->sha1; s2 = machs[n.mach]->sha256; }
         else if (n.seal >= 0) { s1 = bundles[n.seal]->sha1; s2 = bundles[n.seal]->sha256; }
         else { s1 = n.entry->sha1; s2 = n.entry->sha256; }
         base64(h.sha256 ? s2 : s1, h.sha256 ? 32 : 20, &x.seal[h.at]);
-    }
+    } });
     const uint8_t* p = (const uint8_t*)x.seal.data();
     x.crc = crc32(0, p, x.seal.size());
     if (b) SHA1(p, x.seal.size(), x.sha1);
@@ -877,6 +921,15 @@ void Signing::finishMach(int index)
     try {
         std::string resources;
         if (m.bundle >= 0) resources.assign((const char*)bundles[m.bundle]->sha256, 32);
+        const std::string key = signingKey(m, resources);
+        if (auto before = source_.signedBefore(key)) {
+            for (size_t i = 0; i < m.slices.size(); i++) m.pieces[m.slices[i].blobPiece].bytes = before->blobs[i];
+            m.crc = before->crc;
+            memcpy(m.sha1, before->sha1, 20);
+            memcpy(m.sha256, before->sha256, 32);
+            machDone(index);
+            return;
+        }
         for (size_t i = 0; i < m.slices.size(); i++) m.pieces[m.slices[i].blobPiece].bytes = blob(m, i, m.bundle >= 0 ? &resources : nullptr);
 
         Digests d;
@@ -916,14 +969,46 @@ void Signing::finishMach(int index)
         }
         m.crc = crc;
         if (m.digested) d.finish(m.sha1, m.sha256);
+        auto r = std::make_shared<Source::Signed>();
+        for (auto& s : m.slices) r->blobs.push_back(m.pieces[s.blobPiece].bytes);
+        r->crc = crc;
+        memcpy(r->sha1, m.sha1, 20);
+        memcpy(r->sha256, m.sha256, 32);
+        source_.remember(key, r);
+        machDone(index);
     } catch (Unsupported& u) {
         if (u.file.empty()) u.file = e.path;
         throw;
     }
+}
+
+void Signing::machDone(int index)
+{
     std::lock_guard<std::mutex> g(lock_);
     doneMach_[(size_t)index] = 1;
     left_--;
     changed_.notify_all();
+}
+
+// Everything a finished Mach-O depends on.
+std::string Signing::signingKey(const MachOutput& m, const std::string& resources) const
+{
+    std::string k;
+    auto add = [&](const std::string& s) { const uint64_t n = s.size(); k.append((const char*)&n, 8); k += s; };
+    auto number = [&](uint64_t n) { k.append((const char*)&n, 8); };
+    number((uint64_t)(uintptr_t)nodes[m.node].entry);
+    add(signer_);
+    number(m.digested);
+    number(m.bundle >= 0);
+    add(resources);
+    add(m.fatHead);
+    add(m.identifier);
+    add(m.infoSHA256);
+    add(m.entitlements);
+    for (auto& h : m.heads) add(h);
+    for (auto& s : m.slices) { number(s.length); number(s.blobSize); }
+    for (auto& p : m.pieces) { number(p.kind); number(p.length); number(p.offset); }
+    return sha256(k);
 }
 
 void Signing::wait()

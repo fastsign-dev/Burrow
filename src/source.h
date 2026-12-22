@@ -121,7 +121,8 @@ public:
     static std::unique_ptr<Source> open(const std::string& path);
 
     std::vector<std::unique_ptr<Entry>> entries;       // Payload/ only, archive order
-    std::map<std::string, Entry*> byPath;
+    std::map<std::string, Entry*> byPath;              // files and links
+    std::vector<Entry*> sorted, folders;               // files and links by path; folders that have an entry
     uint64_t fileSize = 0;
 
     // Asked just before a Mach-O is hashed: what it may start with once signed (all bytes in front of
@@ -145,7 +146,20 @@ public:
     std::string contents(Entry& e);                    // small files
 
     static void sniff(Entry& e);                       // fills machMagic and mach
-    void add(std::unique_ptr<Entry> e);                // an extra entry (memory backed), hashed like the rest
+    // An extra file, hashed like the rest. Asking for the same file again returns the first one.
+    Entry& add(const std::string& path, const std::string& bytes, uint32_t mode);
+
+    // Results of signing one Mach-O, by everything that goes into them, so that signing again after a change to one
+    // part of the app repeats only what the change touches.
+    struct Signed {
+        std::vector<std::string> blobs;
+        uint32_t crc;
+        uint8_t sha1[20], sha256[32];
+        int used;                                      // `round` when it was last useful
+    };
+    std::shared_ptr<const Signed> signedBefore(const std::string& key);
+    void remember(const std::string& key, std::shared_ptr<Signed> r);
+    void newRound();                                   // forgets what the last three rounds didn't use
 
     Pool pool;
     std::atomic<uint64_t> hashedBytes{0};
@@ -158,7 +172,9 @@ private:
 
     const uint8_t* map_ = nullptr;
     std::vector<std::unique_ptr<Entry>> extra_;
-    std::mutex lock_;
+    std::unordered_map<std::string, std::shared_ptr<Signed>> signed_;
+    int round_ = 0;
+    std::mutex addLock_, lock_;
     std::condition_variable changed_;
     std::atomic<size_t> unfinished_{0};
     std::atomic<bool> cancel_{false};
