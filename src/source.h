@@ -98,6 +98,12 @@ struct Entry {
     std::shared_ptr<void> owned;   // backing memory for entries that don't come from the IPA
 };
 
+// For a .bundle whose Info.plist the signer can't read, such as the old text format iOS still takes: whether it can only
+// be resources, as the classic path takes it to be. It is when the file never mentions an executable and nothing in the
+// folder is code or a link, which could lead to some. Any doubt is a no.
+bool namesNoExecutable(const std::string& plist);
+inline bool onlyResource(const Entry& e) { return e.type != Entry::LINK && !e.machMagic && !e.mach && !e.debugSymbols; }
+
 // Sequential plain bytes of one entry.
 class Reader {
 public:

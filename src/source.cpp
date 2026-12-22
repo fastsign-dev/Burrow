@@ -28,6 +28,12 @@ constexpr uint64_t kMostUnpacked = 64ull << 30;
 
 } // namespace
 
+bool namesNoExecutable(const std::string& plist)
+{
+    // A NUL means UTF-16 or 32, where the search would miss the name.
+    return !plist.empty() && plist.find('\0') == std::string::npos && plist.find("CFBundleExecutable") == std::string::npos;
+}
+
 // ---- Mach-O headers -----------------------------------------------------------------------------------------------
 
 size_t headBytes(const std::string& head, uint64_t sliceLength)

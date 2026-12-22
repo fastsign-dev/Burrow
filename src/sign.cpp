@@ -366,7 +366,14 @@ void Signing::findBundles()
         Found f;
         f.path = path;
         f.plist = text(path + "/Info.plist");
-        if (!plainPlist(f.plist)) throw Unsupported("has an Info.plist in an unusual encoding", path);
+        if (!plainPlist(f.plist)) {
+            if (!root && endsWith(path, ".bundle") && namesNoExecutable(f.plist)) {
+                auto n = std::lower_bound(nodes.begin(), nodes.end(), path + "/", [](const Node& a, const std::string& p) { return *a.path < p; });
+                while (n != nodes.end() && isUnder(*n->path, path) && (n->type == Entry::FOLDER || (n->type == Entry::FILE && onlyResource(*n->entry)))) ++n;
+                if (n == nodes.end() || !isUnder(*n->path, path)) return;
+            }
+            throw Unsupported("has an Info.plist in an unusual encoding", path);
+        }
         jvalue jv;
         jv.read_plist(f.plist);
         f.id = jv["CFBundleIdentifier"].as_cstr();

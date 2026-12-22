@@ -75,6 +75,14 @@ bool isBundle(const std::string& path)
     return false;
 }
 
+bool onlyResources(Source& source, const std::string& bundle, Entry& plist)
+{
+    if (bundle.size() < 7 || bundle.compare(bundle.size() - 7, 7, ".bundle") || plist.size > 1 << 20) return false;
+    for (auto it = source.byPath.lower_bound(bundle + "/"); it != source.byPath.end() && !it->first.compare(0, bundle.size() + 1, bundle + "/"); ++it)
+        if (!onlyResource(*it->second)) return false;
+    return namesNoExecutable(source.contents(plist));
+}
+
 } // namespace
 
 void Skeleton::failed(const std::string& path) const
@@ -134,7 +142,7 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
         const std::string bundle = parentOf(e->path);
         jvalue v;
         if (e->size > 16 << 20 || !v.read_plist(source_.contents(*e))) {
-            if (isBundle(bundle)) throw Unsupported("can't be read by the signer", e->path);
+            if (isBundle(bundle) && !onlyResources(source_, bundle, *e)) throw Unsupported("can't be read by the signer", e->path);
             continue;
         }
         const std::string exe = v["CFBundleExecutable"].as_cstr();
