@@ -623,7 +623,15 @@ struct Source::Job : std::enable_shared_from_this<Job> {
 
     Job(Source& s, Entry& e) : s(s), e(e), priority(priorityOf(e)) {}
 
-    static uint64_t priorityOf(const Entry& e) { return leftOut(e.path) ? 0 : (e.mach ? 1ull << 48 : 0) + e.size; }
+    // Planning waits for what the app and its extensions were allowed to do, which sits at the end of their executables.
+    // Those are often the smallest code there is, so by size alone they would come after everything that isn't waited for.
+    static uint64_t priorityOf(const Entry& e)
+    {
+        if (leftOut(e.path)) return 0;
+        if (!e.mach) return e.size;
+        const bool program = std::any_of(e.mach->slices.begin(), e.mach->slices.end(), [](const Slice& s) { return s.info.filetype == 2; });
+        return (program ? 3ull << 48 : 1ull << 48) + e.size;
+    }
     // Made only when its turn comes: a decoder is 14 KB, and big apps have 20,000 files.
     static void queue(Source& s, Entry& e)
     {
