@@ -191,9 +191,14 @@ void sha256Pages(const uint8_t* p, size_t n, uint8_t* out)
     for (; n; n--, p += kPage, out += 32) SHA256(p, kPage, out);
 }
 
-uint32_t crc32(uint32_t crc, const uint8_t* p, size_t n)
+// Every iPhone that runs iOS 17 has the CRC instructions; the compiler is told to aim lower.
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRC32) || defined(__APPLE__))
+#define FLASH_ARM_CRC 1
+#ifndef __ARM_FEATURE_CRC32
+__attribute__((target("crc")))
+#endif
+static uint32_t armCrc(uint32_t crc, const uint8_t* p, size_t n)
 {
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
     uint32_t c = ~crc;
     for (; n && ((uintptr_t)p & 7); n--) c = __crc32b(c, *p++);
     for (; n >= 64; n -= 64, p += 64) {
@@ -204,6 +209,13 @@ uint32_t crc32(uint32_t crc, const uint8_t* p, size_t n)
     for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); c = __crc32d(c, v); }
     for (; n; n--) c = __crc32b(c, *p++);
     return ~c;
+}
+#endif
+
+uint32_t crc32(uint32_t crc, const uint8_t* p, size_t n)
+{
+#if defined(FLASH_ARM_CRC)
+    return armCrc(crc, p, n);
 #else
 #if defined(__x86_64__)
     static const bool fold = __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.1");
