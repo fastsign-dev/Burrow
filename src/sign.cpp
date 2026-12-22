@@ -83,8 +83,9 @@ std::string cutHead(const Slice& s) { return s.head.substr(0, (size_t)std::min<u
 
 bool hasRoom(const Slice& s, const MachHead& h, uint64_t blob)
 {
-    // A signature command that points past the end of the file must be corrected even when the blob would fit.
-    return h.hasSignature && h.signatureEnd <= s.length && h.codeLength + blob <= s.length;
+    // iOS reads only as much as the signature command says, so what the file has room for isn't enough. A command that
+    // points past the end of the file must be corrected too.
+    return h.hasSignature && h.signatureEnd <= s.length && h.codeLength + blob <= h.signatureEnd;
 }
 
 const char* kEmptyEntitlements = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
@@ -364,8 +365,12 @@ void Signing::findBundles()
         if (!plainPlist(f.plist)) throw Unsupported("has an Info.plist in an unusual encoding", path);
         jvalue jv;
         jv.read_plist(f.plist);
-        f.id = jv["CFBundleIdentifier"].as_string();
-        f.exe = jv["CFBundleExecutable"].as_string();
+        f.id = jv["CFBundleIdentifier"].as_cstr();
+        f.exe = jv["CFBundleExecutable"].as_cstr();
+        for (const char* k : {"CFBundleIdentifier", "CFBundleExecutable"}) {
+            const jvalue v = jv[k];
+            if (!v.is_null() && !v.is_string()) throw Unsupported("has an Info.plist value of an unusual type", path);
+        }
         if (!root && endsWith(path, ".bundle")) {
             // A .bundle is code only when it names an executable that is a Mach-O file.
             if (f.exe.empty()) return;
@@ -415,7 +420,7 @@ void Signing::findBundles()
         n = Node();
         n.path = &*owned_.insert(folder + "/CodeResources").first;
         const int old = find(*n.path);
-        n.mode = old < 0 ? S_IFREG | 0644 : nodes[old].mode;
+        n.mode = S_IFREG | (old >= 0 && nodes[old].entry->mode ? nodes[old].entry->mode | 0600 : 0644);
         n.seal = (int)(&f - &found[0]);
         extra.push_back(n);
     }
@@ -458,7 +463,11 @@ void Signing::findMachs()
 {
     for (size_t i = 0; i < nodes.size(); i++) {
         Node& n = nodes[i];
-        if (n.type != Entry::FILE || !n.entry || !n.entry->mach || n.mach >= 0 || !isUnder(*n.path, app)) continue;
+        if (n.type != Entry::FILE || !n.entry || !n.entry->mach || n.mach >= 0) continue;
+        if (!isUnder(*n.path, app)) throw Unsupported("is code outside the app", *n.path);
+        // Code at the root of a folder that looks like a bundle but isn't signed as one: iOS may see it differently.
+        const std::string folder = parentOf(*n.path);
+        if (folder != app && !byBundlePath_.count(folder) && find(folder + "/Info.plist") >= 0) throw Unsupported("is code in a folder that is only partly a bundle", *n.path);
         std::unique_ptr<MachOutput> m(new MachOutput);
         m->node = (int)i;
         m->digested = true;
@@ -554,6 +563,7 @@ void Signing::planMach(MachOutput& m)
         if (out.length > UINT32_MAX) throw Unsupported("would grow past 4 GB");
     }
 
+    if (grow) node.mode = S_IFREG | 0755;
     auto bytes = [&](std::string s) { if (!s.empty()) m.pieces.push_back({Piece::BYTES, s.size(), std::move(s), 0, nullptr}); };
     auto zero = [&](uint64_t n) { if (n) m.pieces.push_back({Piece::ZERO, n, "", 0, nullptr}); };
     auto original = [&](uint64_t at, uint64_t n, const uint32_t* crc) { if (n) m.pieces.push_back({Piece::SOURCE, n, "", at, crc}); };
@@ -821,6 +831,7 @@ Signing::~Signing()
 
 void Signing::start()
 {
+    if (started_.exchange(true)) return;
     // Which bundle seals each file: the nearest one around it. Bundles are sorted by path, so inner ones come later.
     std::vector<int> owner(nodes.size(), 0);     // what lies outside the app is waited for with it
     for (size_t b = 0; b < bundles.size(); b++) {

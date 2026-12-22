@@ -121,7 +121,7 @@ private:
     std::condition_variable changed_;
     std::vector<char> doneMach_, doneBundle_;
     std::atomic<int> left_{0}, tasks_{0};
-    std::atomic<bool> cancel_{false};
+    std::atomic<bool> cancel_{false}, started_{false};
     std::unique_ptr<Unsupported> error_;
 };
 

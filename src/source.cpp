@@ -96,6 +96,7 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
         }
         at += size;
     }
+    if (at != end) throw Unsupported("its load commands don't add up to their size");
     if (h.codeLength < end) throw Unsupported("its code signature starts inside its header");
     return h;
 }
