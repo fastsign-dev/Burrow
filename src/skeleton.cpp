@@ -228,6 +228,7 @@ Edits Skeleton::edits() const
                 if (plain_.count(path)) throw Unsupported("became a file", path);
                 // A name the skeleton left out is replaced; anything else is new.
                 out.files[path] = slurp(f.fd, path, size);
+                out.written.insert(path);
                 continue;
             }
             const Entry& e = *old->entry;

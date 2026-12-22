@@ -341,9 +341,14 @@ private:
         if (debugSymbols(f.path)) return false;
         std::vector<std::pair<uint64_t, uint64_t>> slices;
         uint8_t h[8];
-        if (f.size < 28) throw Problem{"A Mach-O file is cut short.", name};
+        read(f.data, h, 4);
+        const bool fat = be32(h) == 0xcafebabe;
+        if (f.size < 28) {
+            if (fat) return false;
+            throw Problem{"A Mach-O file is cut short.", name};
+        }
         read(f.data, h, 8);
-        if (be32(h) == 0xcafebabe) {
+        if (fat) {
             const uint32_t n = be32(h + 4);
             if (!n || n > 32 || 8 + 20ull * n > f.size) return false;
             Bytes t(20 * n);

@@ -254,7 +254,7 @@ void Signing::collect()
         addParents(path);
     };
     const std::string profile = app + "/embedded.mobileprovision";
-    for (auto& f : ed.files) if (f.first != profile) memory(f.first, f.second, true);
+    for (auto& f : ed.files) if (f.first != profile) memory(f.first, f.second, !ed.written.count(f.first));
     const int oldProfile = find(profile);
     if (oldProfile >= 0) nodes.erase(nodes.begin() + oldProfile);
     memory(profile, req_.identity->asset.m_strProvData, false);

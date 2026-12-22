@@ -11,6 +11,7 @@ namespace flash {
 struct Edits {
     std::set<std::string> removed;                               // files, or folders with everything in them
     std::map<std::string, std::string> files;                    // new or replaced files
+    std::set<std::string> written;                               // those of `files` that don't take over an old one's mode
     std::set<std::string> folders;                               // new folders
     std::map<std::string, std::vector<std::string>> heads;       // Mach-O headers: one per slice, same lengths as before
     std::map<std::string, std::string> fatHeads;
