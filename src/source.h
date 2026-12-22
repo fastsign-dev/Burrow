@@ -125,6 +125,38 @@ private:
     bool done_ = false;
 };
 
+// Memory for unpacked chunks, handed out again as it is: clearing it, or having the system map fresh pages for every
+// chunk, takes a good part of the time unpacking does. Whoever gets a buffer must not read what it didn't write.
+class Buffers {
+public:
+    typedef std::unique_ptr<uint8_t[]> Ref;
+    explicit Buffers(size_t size) : size_(size) { free_.reserve(kKept); }     // put() mustn't have to allocate
+    Ref get()
+    {
+        {
+            std::lock_guard<std::mutex> g(lock_);
+            if (!free_.empty()) { Ref b = std::move(free_.back()); free_.pop_back(); return b; }
+        }
+        return Ref(new uint8_t[size_]);
+    }
+    void put(Ref b)
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        if (free_.size() < kKept) free_.push_back(std::move(b));
+    }
+    void clear()
+    {
+        std::lock_guard<std::mutex> g(lock_);
+        free_.clear();
+    }
+
+private:
+    static constexpr size_t kKept = 16;                // about what the threads have in hand at once
+    const size_t size_;
+    std::mutex lock_;
+    std::vector<Ref> free_;
+};
+
 class Source {
 public:
     ~Source();
@@ -185,12 +217,14 @@ public:
 private:
     struct Job;
     friend struct Job;
+    Source();
     void index(const std::string& path);
     void hash(Entry& e);                               // queues it
     void finished(Entry& e, int state, std::string error);
 
     const uint8_t* map_ = nullptr;
     Predict predict_;
+    Buffers buffers_;
     std::vector<std::unique_ptr<Entry>> extra_;
     std::unordered_map<std::string, std::shared_ptr<Signed>> signed_;
     int round_ = 0;

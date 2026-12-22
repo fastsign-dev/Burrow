@@ -365,6 +365,8 @@ static bool inWatchApp(const std::string& path)
     return false;
 }
 
+Source::Source() : buffers_(kWindow + kChunk + 1 + kSlack) {}
+
 std::unique_ptr<Source> Source::open(const std::string& path, Predict predict)
 {
     std::unique_ptr<Source> s(new Source);
@@ -581,11 +583,12 @@ Source::~Source()
 struct Source::Job : std::enable_shared_from_this<Job> {
     struct Chunk {
         std::shared_ptr<Job> job;
-        std::vector<uint8_t> memory;
+        Buffers::Ref memory;
         const uint8_t* p = nullptr;
         size_t n = 0;
         uint64_t offset = 0;
-        ~Chunk() { job->released(); }
+        // The last chunk's release can end the job, and with it the source.
+        ~Chunk() { if (memory) job->s.buffers_.put(std::move(memory)); job->released(); }
     };
     typedef std::shared_ptr<Chunk> ChunkRef;
 
@@ -769,8 +772,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     std::string decode(Chunk& c, bool last)
     {
         if (e.method == 0) { c.p = e.data + c.offset; return ""; }
-        c.memory.resize(kWindow + kChunk + 1 + kSlack);
-        uint8_t* out = c.memory.data() + kWindow;
+        c.memory = s.buffers_.get();
+        uint8_t* out = c.memory.get() + kWindow;
         if (!carry.empty()) memcpy(out - carryHistory, carry.data(), carry.size());
         uint8_t* op = out + (carry.size() - carryHistory);
         uint8_t* limit = out + c.n;
@@ -916,7 +919,7 @@ void Source::finished(Entry& e, int state, std::string error)
         const int64_t took = std::chrono::duration_cast<std::chrono::microseconds>(now - e.began).count();
         if (took > longest_.microseconds) longest_ = {took, e.size};
     }
-    unfinished_--;
+    if (!--unfinished_) buffers_.clear();
     changed_.notify_all();
 }
 
@@ -1088,7 +1091,7 @@ std::shared_ptr<Source::Segment> Source::segment(Entry& e, size_t i, bool ahead)
             { std::lock_guard<std::mutex> g(segmentLock_); mine = !seg->claimed && !cancel_; if (mine) seg->claimed = true; }
             if (mine) decode(*p, i, *seg);
             std::lock_guard<std::mutex> g(lock_);
-            unfinished_--;
+            if (!--unfinished_) buffers_.clear();
             changed_.notify_all();
         });
         return seg;
