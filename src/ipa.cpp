@@ -56,7 +56,9 @@ Ipa::Ipa(Signing& s) : s_(s)
     }
     std::sort(plain.begin(), plain.end(), [&](int a, int b) {
         const Entry *x = s_.nodes[(size_t)a].entry, *y = s_.nodes[(size_t)b].entry;
-        return x->data != y->data ? x->data < y->data : a < b;
+        // In the order they sit in the source file, new files last: where those are in memory says nothing.
+        if (!x->owned != !y->owned) return !x->owned;
+        return x->owned || x->data == y->data ? a < b : x->data < y->data;
     });
     for (int i : plain) add(i);
     for (int i = 0; i < n; i++) if (s_.nodes[(size_t)i].mach >= 0 && s_.machs[(size_t)s_.nodes[(size_t)i].mach]->bundle < 0) add(i);

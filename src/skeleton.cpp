@@ -196,6 +196,7 @@ Edits Skeleton::edits() const
         if (!d) throw Unsupported("couldn't be read back", dir);
         std::vector<std::string> names;
         for (errno = 0; dirent* x = readdir(d.get()); errno = 0) if (strcmp(x->d_name, ".") && strcmp(x->d_name, "..")) names.push_back(x->d_name);
+        std::sort(names.begin(), names.end());    // the folder's own order changes from one stand-in to the next
         if (errno) throw Unsupported("couldn't be read back", dir);
         for (auto& name : names) {
             const std::string path = dir + "/" + name, real = folder_ + "/" + path;
