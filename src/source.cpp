@@ -454,7 +454,7 @@ void Source::index(const std::string& path)
             if (slash == std::string::npos) break;
             start = slash + 1;
         }
-        if (name.find_first_of(":\\") != std::string::npos) throw Unsupported("has an unusual path", name);
+        if (name.find('\\') != std::string::npos) throw Unsupported("has an unusual path", name);
         if (!validUTF8(name)) throw Unsupported("has a name that isn't UTF-8", name);
         if (name.find_first_of("\n\r\t") != std::string::npos) throw Unsupported("has a line break or tab in its name", name);
         if (flags & 1) throw Unsupported("is encrypted", name);
