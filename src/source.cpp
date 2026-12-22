@@ -609,6 +609,9 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     std::vector<uint8_t> carry;     // up to 32 KB of history, then bytes decoded past the last chunk
     size_t carryHistory = 0;
     uint32_t crc = 0;
+    struct Edge { uint64_t at; Slice* slice; bool end; uint32_t crc; };
+    std::vector<Edge> edges;        // where the unchanged code of each slice starts and ends, in file order
+    size_t passed = 0;              // edges `crc` has reached
     Digests whole;
     std::vector<std::unique_ptr<Strand>> strands;
 
@@ -667,6 +670,14 @@ struct Source::Job : std::enable_shared_from_this<Job> {
             e.midstates.push_back(std::move(m));
         }
         if (e.method == 8) inflate.init(e.data, (size_t)e.packed);
+        if (e.mach) {
+            for (Slice& sl : e.mach->slices) {
+                if (!sl.bodyLength()) continue;
+                edges.push_back({sl.offset + sl.head.size(), &sl, false, 0});
+                edges.push_back({sl.offset + sl.bodyEnd, &sl, true, 0});
+            }
+            std::stable_sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return a.at < b.at; });
+        }
         if (e.size <= kChunk) { small(); return; }
         if (e.mach) {
             const Slice& sl = e.mach->slices[0];
@@ -707,9 +718,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
             p = buffer.data();
         }
         const size_t n = (size_t)e.size;
-        crc = crc32(0, p, n);
+        checksum(p, 0, n);
         if (e.mach) {
-            bodyCrcs(p, 0, n);
             code(p, 0, n);
             if (e.mach->simple()) {
                 const Slice& sl = e.mach->slices[0];
@@ -750,11 +760,29 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         SHA256(page, length, &sl.pages[sl.pages.size() - 32]);
     }
 
-    void bodyCrcs(const uint8_t* p, uint64_t at, size_t n)
+    // The checksum of the whole file, noted on the way at every edge.
+    void checksum(const uint8_t* p, uint64_t at, size_t n)
     {
-        for (Slice& sl : e.mach->slices) {
-            uint64_t a = std::max(at, sl.offset + sl.head.size()), b = std::min(at + n, sl.offset + sl.bodyEnd);
-            if (a < b) sl.bodyCrc = crc32(sl.bodyCrc, p + (a - at), (size_t)(b - a));
+        const uint64_t end = at + n;
+        for (; passed < edges.size() && edges[passed].at <= end; passed++) {
+            const size_t k = (size_t)(edges[passed].at - at);
+            crc = crc32(crc, p, k);
+            p += k;
+            at += k;
+            edges[passed].crc = crc;
+        }
+        crc = crc32(crc, p, (size_t)(end - at));
+    }
+
+    // With the checksum of A and of A followed by B, that of B: moving A's behind B's length and taking it out again.
+    void bodyCrcs()
+    {
+        for (size_t i = 0; i < edges.size(); i++) {
+            if (edges[i].end) continue;
+            Slice& sl = *edges[i].slice;
+            size_t j = i + 1;
+            while (edges[j].slice != &sl) j++;
+            sl.bodyCrc = edges[j].crc ^ crc32Join(edges[i].crc, 0, sl.bodyLength());
         }
     }
 
@@ -798,9 +826,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
             ChunkRef c = chunk();
             std::string bad = decode(*c, last);
             if (!bad.empty()) { fail(bad); return; }
-            crc = crc32(crc, c->p, c->n);
+            checksum(c->p, c->offset, c->n);
             if (e.mach) {
-                bodyCrcs(c->p, c->offset, c->n);
                 auto self = shared_from_this();
                 s.pool.add(priority, [self, c] { self->code(c->p, c->offset, c->n); });
             }
@@ -879,6 +906,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         // Everything found here was in the file as it came, but for running out of memory or being told to stop.
         e.damaged = !why.empty() && !stopped;
         if (why.empty() && e.mach) {
+            bodyCrcs();
             try {
                 for (Slice& sl : e.mach->slices) if (sl.offset % kPage && sl.bodyLength()) oddSlice(sl);
             } catch (const Unsupported& u) { why = u.reason; }
