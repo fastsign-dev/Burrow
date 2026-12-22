@@ -771,7 +771,10 @@ void Signing::planSeal(int b)
         const std::string& to = *nodes[f.node].link;
         escaped(tail.t, to.data(), to.size());
         tail.t += "</string>\n\t\t</dict>\n";
+        x.sealed++;
     }
+    // A file is listed with two hashes.
+    for (size_t k = blocks; k < parts.size(); k++) x.sealed += parts[k].holes.size() / 2;
 
     size_t size1 = 0, size2 = 0;
     for (size_t k = 0; k < parts.size(); k++) (k < blocks ? size1 : size2) += parts[k].t.size();

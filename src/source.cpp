@@ -903,6 +903,7 @@ void Source::finished(Entry& e, int state, std::string error)
     for (Waiter& w : calls) w.call();
     // Notified under the lock: the destructor may run as soon as it sees the count reach zero.
     std::lock_guard<std::mutex> g(lock_);
+    if (!e.owned) hashedAfter = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - opened).count();
     unfinished_--;
     changed_.notify_all();
 }

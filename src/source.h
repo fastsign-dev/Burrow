@@ -5,6 +5,7 @@
 #include "inflate.h"
 #include "pool.h"
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <list>
 #include <map>
@@ -167,6 +168,9 @@ public:
 
     Pool pool;
     std::atomic<uint64_t> hashedBytes{0};
+    // From opening to the last file of the IPA being hashed so far, in microseconds.
+    std::atomic<int64_t> hashedAfter{0};
+    const std::chrono::steady_clock::time_point opened = std::chrono::steady_clock::now();
 
 private:
     struct Job;

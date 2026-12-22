@@ -105,6 +105,8 @@ extern "C" void fl_progress(const fl_source* source, uint64_t* done, uint64_t* t
     *total = source->source->hashTotal;
 }
 
+extern "C" double fl_hash_seconds(const fl_source* source) { return (double)source->source->hashedAfter.load() / 1e6; }
+
 extern "C" uint64_t fl_unpacked(const fl_source* source)
 {
     uint64_t n = 0;
@@ -205,6 +207,8 @@ extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_requ
 extern "C" void fl_signed_free(fl_signed* app) { delete app; }
 
 extern "C" uint64_t fl_size(const fl_signed* app) { return app->ipa->size(); }
+
+extern "C" int fl_sealed(const fl_signed* app) { return (int)app->signing->bundles[0]->sealed; }
 
 extern "C" uint64_t fl_last_part(const fl_signed* app) { return app->ipa->lastPart(); }
 

@@ -66,6 +66,7 @@ struct Bundle {
     int parent = -1, exe = -1, sealNode = -1;
     std::atomic<int> pending{0};
     std::string seal;                                            // CodeResources
+    size_t sealed = 0;                                           // how many files it lists, in the list iOS reads
     struct Hole { int node; bool sha256; size_t at; };
     std::vector<Hole> holes;
     // Results
