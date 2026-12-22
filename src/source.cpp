@@ -653,6 +653,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         {
             std::lock_guard<std::mutex> g(s.lock_);
             e.state = Entry::RUNNING;
+            e.began = std::chrono::steady_clock::now();
             auto it = s.demanded_.find(&e);
             if (it != s.demanded_.end()) heads = it->second;
         }
@@ -909,7 +910,12 @@ void Source::finished(Entry& e, int state, std::string error)
     for (Waiter& w : calls) w.call();
     // Notified under the lock: the destructor may run as soon as it sees the count reach zero.
     std::lock_guard<std::mutex> g(lock_);
-    if (!e.owned) hashedAfter = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - opened).count();
+    if (!e.owned && !cancel_) {
+        const auto now = std::chrono::steady_clock::now();
+        hashedAfter = std::chrono::duration_cast<std::chrono::microseconds>(now - opened).count();
+        const int64_t took = std::chrono::duration_cast<std::chrono::microseconds>(now - e.began).count();
+        if (took > longest_.microseconds) longest_ = {took, e.size};
+    }
     unfinished_--;
     changed_.notify_all();
 }
@@ -1020,6 +1026,7 @@ Digests Source::digestFor(Entry& e, const std::string& head)
 {
     wait(e);
     const Slice& sl = e.mach->slices[0];
+    readAgain += sl.bodyLength();
     Digests d;
     d.add(head.data(), head.size());
     std::vector<uint8_t> buffer((size_t)std::min<uint64_t>(1 << 20, sl.bodyLength()));

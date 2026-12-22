@@ -95,6 +95,7 @@ struct Entry {
     std::vector<std::unique_ptr<Checkpoint>> checkpoints;
     std::string error;
     bool damaged = false;          // failed because the file is broken
+    std::chrono::steady_clock::time_point began;   // when hashing it started
     std::shared_ptr<void> owned;   // backing memory for entries that don't come from the IPA
 };
 
@@ -176,6 +177,9 @@ public:
     std::atomic<uint64_t> hashedBytes{0};
     // From opening to the last file of the IPA being hashed so far, in microseconds.
     std::atomic<int64_t> hashedAfter{0};
+    struct Longest { int64_t microseconds = 0; uint64_t size = 0; };
+    Longest longestFile() { std::lock_guard<std::mutex> g(lock_); return longest_; }
+    std::atomic<uint64_t> readAgain{0};                // by digestFor
     const std::chrono::steady_clock::time_point opened = std::chrono::steady_clock::now();
 
 private:
@@ -190,6 +194,7 @@ private:
     std::vector<std::unique_ptr<Entry>> extra_;
     std::unordered_map<std::string, std::shared_ptr<Signed>> signed_;
     int round_ = 0;
+    Longest longest_;
     std::mutex addLock_, lock_;
     std::condition_variable changed_;
     std::atomic<size_t> unfinished_{0};
