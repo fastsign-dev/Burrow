@@ -65,6 +65,7 @@ Ipa::Ipa(Signing& s) : s_(s)
     auto depth = [&](int b) { const std::string& p = s_.bundles[(size_t)b]->path; return std::count(p.begin(), p.end(), '/'); };
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return depth(a) > depth(b); });
     for (int b : order) {
+        if (!b) lastPart_ = size_;
         add(s_.bundles[(size_t)b]->sealNode);
         add(s_.machs[(size_t)s_.bundles[(size_t)b]->exe]->node);
     }

@@ -1,0 +1,232 @@
+#include "skeleton.h"
+#include "../upstream/common/common.h"
+#include "../upstream/common/json.h"
+#include <cerrno>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <openssl/rand.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace flash {
+
+namespace {
+
+constexpr uint64_t kWhole = 1 << 20;           // odd files up to this size are written as they are
+
+struct Fd {
+    int fd;
+    explicit Fd(int f) : fd(f) {}
+    ~Fd() { if (fd >= 0) close(fd); }
+    Fd(const Fd&) = delete;
+};
+
+bool put(int fd, const void* p, size_t n, uint64_t at)
+{
+    for (size_t k = 0; k < n;) {
+        const ssize_t w = pwrite(fd, (const char*)p + k, n - k, (off_t)(at + k));
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        k += (size_t)w;
+    }
+    return true;
+}
+
+bool get(int fd, void* p, size_t n, uint64_t at)
+{
+    for (size_t k = 0; k < n;) {
+        const ssize_t r = pread(fd, (char*)p + k, n - k, (off_t)(at + k));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        k += (size_t)r;
+    }
+    return true;
+}
+
+std::string parentOf(const std::string& p) { size_t at = p.rfind('/'); return at == std::string::npos ? "" : p.substr(0, at); }
+std::string baseName(const std::string& p) { size_t at = p.rfind('/'); return at == std::string::npos ? p : p.substr(at + 1); }
+
+// Files whose contents the app's code reads or changes.
+bool wanted(const std::string& path)
+{
+    const std::string name = baseName(path);
+    return name == "Info.plist" || name == "InfoPlist.strings" || name == "InfoPlist.loctable" || name == "embedded.mobileprovision";
+}
+
+} // namespace
+
+void Skeleton::failed(const std::string& path) const
+{
+    throw Unsupported(std::string("couldn't be written for planning: ") + strerror(errno), path);
+}
+
+Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source), folder_(folder), mark_(32, 0)
+{
+    RAND_bytes((uint8_t*)&mark_[0], (int)mark_.size());
+    auto addFolder = [&](const std::string& path) {
+        std::vector<std::string> need;
+        for (std::string p = path; !p.empty() && !items_.count(p); p = parentOf(p)) need.push_back(p);
+        for (size_t i = need.size(); i--;) {
+            if (mkdir((folder_ + "/" + need[i]).c_str(), 0755)) failed(need[i]);
+            items_[need[i]] = Item{nullptr};
+        }
+    };
+    if (mkdir(folder_.c_str(), 0755) && errno != EEXIST) failed("");
+    for (Entry* e : source_.folders) addFolder(e->path);
+    std::string last;
+    for (Entry* e : source_.sorted) {
+        const std::string parent = parentOf(e->path);
+        if (parent != last) { addFolder(parent); last = parent; }
+    }
+    auto addFile = [&](Entry* e) {
+        if (items_.count(e->path)) return;
+        Item item{e};
+        write(e->path, *e, item);
+        items_[e->path] = item;
+    };
+    for (Entry* e : source_.sorted) {
+        if (e->type == Entry::LINK) {
+            if (symlink(e->link.c_str(), (folder_ + "/" + e->path).c_str())) failed(e->path);
+            items_[e->path] = Item{e};
+            continue;
+        }
+        const bool plist = baseName(e->path) == "Info.plist";
+        if (e->machMagic || e->mach || wanted(e->path)) addFile(e);
+        if (!plist || e->size > 16 << 20) continue;
+        // An executable that isn't code decides what happens to its bundle, so it must be there too.
+        jvalue v;
+        if (!v.read_plist(source_.contents(*e))) continue;
+        const std::string exe = v["CFBundleExecutable"].as_cstr();
+        if (exe.empty()) continue;
+        auto it = source_.byPath.find(parentOf(e->path) + "/" + exe);
+        if (it != source_.byPath.end() && it->second->type == Entry::FILE) addFile(it->second);
+    }
+}
+
+void Skeleton::write(const std::string& path, const Entry& e, Item& item)
+{
+    Fd f(open((folder_ + "/" + path).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644));
+    if (f.fd < 0) failed(path);
+    if (e.mach) {
+        const Mach& m = *e.mach;
+        const Slice& first = m.slices[0];
+        if (first.bodyLength() >= mark_.size() * 2) {
+            if (ftruncate(f.fd, (off_t)e.size)) failed(path);
+            if (m.fat && !put(f.fd, m.fatHead.data(), m.fatHead.size(), 0)) failed(path);
+            for (const Slice& s : m.slices) if (!put(f.fd, s.head.data(), s.head.size(), s.offset)) failed(path);
+            item.mark = first.offset + first.bodyEnd - mark_.size();
+            if (!put(f.fd, mark_.data(), mark_.size(), item.mark)) failed(path);
+            return;
+        }
+    }
+    if (e.size <= kWhole || wanted(path)) {
+        const std::string s = source_.contents(const_cast<Entry&>(e));
+        if (!put(f.fd, s.data(), s.size(), 0)) failed(path);
+        return;
+    }
+    // Only looked at to see that it isn't code.
+    std::string head(4096, 0);
+    Reader(e).read((uint8_t*)&head[0], head.size());
+    if (ftruncate(f.fd, (off_t)e.size) || !put(f.fd, head.data(), head.size(), 0)) failed(path);
+    item.mark = e.size - mark_.size();
+    if (!put(f.fd, mark_.data(), mark_.size(), item.mark)) failed(path);
+}
+
+void Skeleton::fill(const std::string& path)
+{
+    auto it = items_.find(path);
+    if (it == items_.end() || !it->second.entry || !it->second.mark || !it->second.entry->mach) return;
+    Entry& e = *it->second.entry;
+    source_.wait(e);
+    Fd f(open((folder_ + "/" + path).c_str(), O_WRONLY | O_CLOEXEC));
+    if (f.fd < 0) failed(path);
+    for (const Slice& s : e.mach->slices) if (!put(f.fd, s.tail.data(), s.tail.size(), s.offset + s.bodyEnd)) failed(path);
+}
+
+Edits Skeleton::edits() const
+{
+    Edits out;
+    std::set<std::string> seen;
+    auto slurp = [&](int fd, const std::string& path, uint64_t size) {
+        if (size > 256 << 20) throw Unsupported("is an unusually large new file", path);
+        std::string s((size_t)size, 0);
+        if (size && !get(fd, &s[0], s.size(), 0)) throw Unsupported("couldn't be read back", path);
+        return s;
+    };
+    std::vector<std::string> todo{"Payload"};
+    while (!todo.empty()) {
+        const std::string dir = todo.back();
+        todo.pop_back();
+        std::unique_ptr<DIR, int (*)(DIR*)> d(opendir((folder_ + "/" + dir).c_str()), closedir);
+        if (!d) throw Unsupported("couldn't be read back", dir);
+        std::vector<std::string> names;
+        for (errno = 0; dirent* x = readdir(d.get()); errno = 0) if (strcmp(x->d_name, ".") && strcmp(x->d_name, "..")) names.push_back(x->d_name);
+        if (errno) throw Unsupported("couldn't be read back", dir);
+        for (auto& name : names) {
+            const std::string path = dir + "/" + name, real = folder_ + "/" + path;
+            auto it = items_.find(path);
+            const Item* old = it == items_.end() ? nullptr : &it->second;
+            seen.insert(path);
+            struct stat st;
+            if (lstat(real.c_str(), &st)) throw Unsupported("couldn't be read back", path);
+            if (S_ISDIR(st.st_mode)) {
+                if (old && old->entry) throw Unsupported("became a folder", path);
+                if (!old) {
+                    if (source_.byPath.count(path)) throw Unsupported("is both a file and a folder", path);
+                    out.folders.insert(path);
+                }
+                todo.push_back(path);
+                continue;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                char to[1025];
+                const ssize_t n = readlink(real.c_str(), to, sizeof(to));
+                if (n < 0 || !old || !old->entry || old->entry->type != Entry::LINK || old->entry->link != std::string(to, (size_t)n)) throw Unsupported("is a new symlink", path);
+                continue;
+            }
+            if (!S_ISREG(st.st_mode)) throw Unsupported("isn't a regular file", path);
+            if (old && (!old->entry || old->entry->type != Entry::FILE)) throw Unsupported("became a file", path);
+            Fd f(open(real.c_str(), O_RDONLY | O_CLOEXEC));
+            if (f.fd < 0) throw Unsupported("couldn't be read back", path);
+            const uint64_t size = (uint64_t)st.st_size;
+            if (!old) {
+                // A name the skeleton left out is replaced; anything else is new.
+                out.files[path] = slurp(f.fd, path, size);
+                continue;
+            }
+            const Entry& e = *old->entry;
+            if (old->mark) {
+                std::string mark(mark_.size(), 0);
+                if (size == e.size && get(f.fd, &mark[0], mark.size(), old->mark) && mark == mark_) {
+                    if (!e.mach) continue;
+                    const Mach& m = *e.mach;
+                    bool changed = false;
+                    std::vector<std::string> heads;
+                    for (const Slice& s : m.slices) {
+                        std::string h(s.head.size(), 0);
+                        if (!get(f.fd, &h[0], h.size(), s.offset)) throw Unsupported("couldn't be read back", path);
+                        changed |= h != s.head;
+                        heads.push_back(std::move(h));
+                    }
+                    if (changed) out.heads[path] = std::move(heads);
+                    if (m.fat) {
+                        std::string h(m.fatHead.size(), 0);
+                        if (!get(f.fd, &h[0], h.size(), 0)) throw Unsupported("couldn't be read back", path);
+                        if (h != m.fatHead) out.fatHeads[path] = std::move(h);
+                    }
+                    continue;
+                }
+            }
+            std::string now = slurp(f.fd, path, size);
+            if (!old->mark && size == e.size && now == source_.contents(*old->entry)) continue;
+            out.files[path] = std::move(now);
+        }
+    }
+    for (auto& i : items_) {
+        if (!seen.count(i.first)) out.removed.insert(i.first);
+    }
+    return out;
+}
+
+} // namespace flash

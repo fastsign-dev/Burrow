@@ -9,6 +9,8 @@ class Ipa {
 public:
     explicit Ipa(Signing& signing);
     uint64_t size() const { return size_; }
+    // Where the app's own seal and executable start. They come last, so nothing in front of them makes a whole app.
+    uint64_t lastPart() const { return lastPart_; }
     // Fills all of [offset, offset + n). Throws Unsupported when signing failed.
     void read(uint64_t offset, uint8_t* to, size_t n);
     // Writes the whole IPA to a file, in parallel. False with errno set when a write fails.
@@ -28,7 +30,7 @@ private:
 
     Signing& s_;
     std::vector<Item> items_;
-    uint64_t directoryStart_ = 0, directorySize_ = 0, size_ = 0;
+    uint64_t directoryStart_ = 0, directorySize_ = 0, size_ = 0, lastPart_ = 0;
     std::string directory_;
     std::once_flag built_;
 };

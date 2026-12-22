@@ -470,6 +470,17 @@ void Source::index(const std::string& path)
     madvise((void*)map_, (size_t)fileSize, MADV_WILLNEED);
 }
 
+std::string Source::appPath() const
+{
+    for (auto& e : entries) {
+        const size_t slash = e->path.find('/', 8);
+        if (e->path.size() < 13 || (slash == std::string::npos && e->type != Entry::FOLDER)) continue;
+        const std::string p = e->path.substr(0, slash);
+        if (p.size() > 12 && !p.compare(p.size() - 4, 4, ".app")) return p;
+    }
+    return "";
+}
+
 Source::~Source()
 {
     cancel_ = true;
@@ -520,7 +531,16 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     bool paused = false, produceDone = false, over = false;
     std::string error;
 
-    Job(Source& s, Entry& e) : s(s), e(e), priority((e.mach ? 1ull << 48 : 0) + e.size) {}
+    Job(Source& s, Entry& e) : s(s), e(e), priority(leftOut(e.path) ? 0 : (e.mach ? 1ull << 48 : 0) + e.size) {}
+
+    // Parts FastSign never signs along: hashed last, in case they are kept after all.
+    static bool leftOut(const std::string& path)
+    {
+        const size_t app = path.find('/', 8);
+        if (app == std::string::npos) return false;
+        for (const char* f : {"Watch/", "WatchKit/", "com.apple.WatchPlaceholder/", "AppClips/"}) if (!path.compare(app + 1, strlen(f), f)) return true;
+        return false;
+    }
 
     void begin()
     {
@@ -808,7 +828,7 @@ int Source::forget(const void* owner)
 void Source::start()
 {
     size_t n = 0;
-    for (auto& e : entries) if (e->type == Entry::FILE) n++;
+    for (auto& e : entries) if (e->type == Entry::FILE) { n++; hashTotal += e->size; }
     unfinished_ += n;
     for (auto& e : entries) {
         if (e->type != Entry::FILE) { e->state = Entry::READY; continue; }

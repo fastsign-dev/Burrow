@@ -123,7 +123,8 @@ public:
     std::vector<std::unique_ptr<Entry>> entries;       // Payload/ only, archive order
     std::map<std::string, Entry*> byPath;              // files and links
     std::vector<Entry*> sorted, folders;               // files and links by path; folders that have an entry
-    uint64_t fileSize = 0;
+    uint64_t fileSize = 0, hashTotal = 0;              // hashTotal: plain bytes of all files
+    std::string appPath() const;                       // Payload/X.app, the first one; "" when there is none
 
     // Asked just before a Mach-O is hashed: what it may start with once signed (all bytes in front of
     // the unchanged code). Only for files that are `simple`. Set before `start`.
