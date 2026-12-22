@@ -716,6 +716,11 @@ private:
         entries.get_keys(keys);
         std::set<std::string> left(keys.begin(), keys.end());
         if (left.size() != keys.size()) throw Problem{"The seal lists a file twice.", b.rel};
+        // iOS never counts these at the top of a bundle, so sealed ones read as deleted and it refuses the app.
+        for (const std::string& rel : keys) {
+            const std::string top = rel.substr(0, rel.find('/'));
+            if (top == "CodeResources" || top == "_CodeSignature" || top == "_MASReceipt") throw Problem{"A signature file is sealed as part of the app.", b.rel + ": " + rel};
+        }
         if (b.rel == "/" && !left.count("embedded.mobileprovision")) throw Problem{"The embedded profile isn't sealed.", "embedded.mobileprovision"};
         for (File& f : files_) {
             if (f.kind == File::FOLDER || !startsWith(f.path, prefix) || f.path == own) continue;

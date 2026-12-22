@@ -55,6 +55,14 @@ bool wanted(const std::string& path)
     return name == "Info.plist" || name == "InfoPlist.strings" || name == "InfoPlist.loctable" || name == "embedded.mobileprovision";
 }
 
+// What BundleHygiene removes of an old signature. The seal itself stays out: it's large, and is replaced anyway.
+bool leftover(const std::string& path)
+{
+    if (baseName(path) == "CodeResources") return baseName(parentOf(path)) != "_CodeSignature";
+    for (std::string p = path; !p.empty(); p = parentOf(p)) if (baseName(p) == "_CodeSignature" || baseName(p) == "_MASReceipt") return true;
+    return false;
+}
+
 // By its name: the kinds BundleHygiene and the planner look at.
 bool isBundle(const std::string& path)
 {
@@ -91,7 +99,7 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
             if (std::count(p.begin(), p.end(), '/') < 3 || baseName(p).find('.') != std::string::npos) return addFolder(p);
     };
     if (mkdir(folder_.c_str(), 0755) && errno != EEXIST) failed("");
-    for (Entry* e : source_.folders) if (!e->watch) need(e->path);
+    for (Entry* e : source_.folders) if (!e->watch) { if (leftover(e->path)) addFolder(e->path); else need(e->path); }
     std::string last;
     for (Entry* e : source_.sorted) {
         if (e->watch) continue;
@@ -120,7 +128,7 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
             continue;
         }
         const bool plist = baseName(e->path) == "Info.plist";
-        if (e->machMagic || e->mach || wanted(e->path)) addFile(e);
+        if (e->machMagic || e->mach || wanted(e->path) || leftover(e->path)) addFile(e);
         if (!plist) continue;
         // An executable that isn't code decides what happens to its bundle, so it must be there too.
         const std::string bundle = parentOf(e->path);
