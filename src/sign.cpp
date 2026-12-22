@@ -271,6 +271,8 @@ void Signing::collect()
     std::string checked;
     for (auto& n : nodes) {
         if (n.type == Entry::FOLDER) continue;
+        // BundleHygiene removes debug symbols, so this is a folder it didn't take for one.
+        if (n.entry && n.entry->debugSymbols) throw Unsupported("is in an unusual debug symbol folder", *n.path);
         // Nothing may sit inside a file or behind a link.
         const size_t slash = n.path->rfind('/');
         if (slash != checked.size() || n.path->compare(0, slash, checked)) {

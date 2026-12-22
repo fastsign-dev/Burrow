@@ -80,6 +80,7 @@ public:
     ~Signing();                                                  // stops and waits for its own work
 
     void start();                                                // hashes and signs in the background
+    void cancel() { fail(Unsupported("cancelled")); }
     void wait();                                                 // until all is done; throws Unsupported
     bool finished() const { return left_.load() == 0; }
 

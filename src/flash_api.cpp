@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstring>
 #include <new>
+#include <set>
 #include <openssl/crypto.h>
 #include <openssl/provider.h>
 
@@ -122,10 +123,16 @@ extern "C" int fl_wait(fl_source* source, zs_error* err)
 extern "C" char* fl_odd_names(const fl_source* source, size_t* length)
 {
     std::string all;
-    auto add = [&](const std::string& p) {
-        if (std::any_of(p.begin(), p.end(), [](char c) { return c & 0x80; })) all.append(p.c_str(), p.size() + 1);
-    };
-    for (auto& e : source->source->entries) add(e->path);
+    std::set<std::string> seen;
+    // Folders too, whether or not the archive lists them: two of them can be one folder to iOS.
+    for (auto& e : source->source->entries) {
+        const size_t odd = (size_t)(std::find_if(e->path.begin(), e->path.end(), [](char c) { return c & 0x80; }) - e->path.begin());
+        for (size_t end = e->path.size(); end != std::string::npos && end > odd; end = e->path.rfind('/', end - 1)) {
+            const std::string p = e->path.substr(0, end);
+            if (!seen.insert(p).second) break;
+            all.append(p.c_str(), p.size() + 1);
+        }
+    }
     *length = all.size();
     char* c = (char*)malloc(all.size() + 1);
     if (c) memcpy(c, all.c_str(), all.size() + 1);
@@ -244,7 +251,18 @@ extern "C" int fl_check(fl_signed* app, int* machs, int* sealed, int* bundles, z
     });
 }
 
-extern "C" void fl_cancel(fl_signed* app) { app->cancel = true; }
+extern "C" void fl_cancel(fl_signed* app)
+{
+    app->cancel = true;
+    app->signing->cancel();
+}
+
+extern "C" const char* fl_seal(const fl_signed* app, int bundle, size_t* length)
+{
+    const std::string& s = app->signing->bundles[(size_t)bundle]->seal;
+    *length = s.size();
+    return s.data();
+}
 
 extern "C" int fl_bundle_count(const fl_signed* app) { return (int)app->bundles.size(); }
 

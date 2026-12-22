@@ -307,7 +307,7 @@ private:
         whole(f, true);
         // Signed code is always stored, so compressed code is code the signer missed.
         const uint32_t magic = le32(f.head);
-        if (f.kind == File::REGULAR && f.method && (magic == 0xfeedfacf || magic == 0xfeedface) && !debugSymbols(f.path)) throw Problem{"Not signed.", shown(f.path)};
+        if (f.kind == File::REGULAR && f.method && (magic == 0xfeedfacf || magic == 0xfeedface)) throw Problem{"Not signed.", shown(f.path)};
     }
 
     std::string text(const File& f)
@@ -322,23 +322,10 @@ private:
 
     struct Blob { uint32_t type; const uint8_t* p; uint32_t length; };
 
-    bool debugSymbols(const std::string& path) const
-    {
-        const std::string rel = shown(path);
-        for (size_t s = 0; s < rel.size();) {
-            const size_t slash = rel.find('/', s);
-            if (slash == std::string::npos) return false;
-            if (slash - s >= 5 && !strncasecmp(rel.c_str() + slash - 5, ".dSYM", 5)) return true;
-            s = slash + 1;
-        }
-        return false;
-    }
-
     // Plans the work for one Mach-O. False when the file only looks like one.
     bool mach(File& f, std::vector<std::function<void()>>& tasks)
     {
         const std::string name = shown(f.path);
-        if (debugSymbols(f.path)) return false;
         std::vector<std::pair<uint64_t, uint64_t>> slices;
         uint8_t h[8];
         read(f.data, h, 4);
@@ -629,6 +616,7 @@ private:
             sealed_++;
         }
         for (auto& rel : left) if (!omitted(rel)) throw Problem{"A sealed file is missing.", b.rel + ": " + rel};
+        sealed_ += left.size();
     }
 };
 

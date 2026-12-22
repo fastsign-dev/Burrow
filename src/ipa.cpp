@@ -212,6 +212,7 @@ bool Ipa::write(const std::string& path)
             const size_t n = (size_t)std::min(step, size_ - at);
             try { read(at, b.data(), n); }
             catch (const Unsupported& u) { std::lock_guard<std::mutex> g(lock); if (!bad) bad.reset(new Unsupported(u)); failed = -1; return; }
+            catch (const std::exception& x) { std::lock_guard<std::mutex> g(lock); if (!bad) bad.reset(new Unsupported(x.what())); failed = -1; return; }
             for (size_t k = 0; k < n;) {
                 ssize_t w = pwrite(fd, b.data() + k, n - k, (off_t)(at + k));
                 if (w < 0 && errno == EINTR) continue;

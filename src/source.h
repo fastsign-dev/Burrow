@@ -146,7 +146,7 @@ public:
     void read(Entry& e, uint64_t offset, uint8_t* to, size_t n);
     std::string contents(Entry& e);                    // small files
 
-    static void sniff(Entry& e);                       // fills machMagic and mach
+    static void sniff(Entry& e, std::atomic<uint64_t>* budget = nullptr);                      // fills machMagic and mach
     // An extra file, hashed like the rest. Asking for the same file again returns the first one.
     Entry& add(const std::string& path, const std::string& bytes, uint32_t mode);
 

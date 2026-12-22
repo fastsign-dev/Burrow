@@ -77,8 +77,10 @@ int fl_write(fl_signed *app, const char *path, zs_error *err);
 /// Checks the finished IPA from its bytes, with code of its own: zip structure and checksums, every page hash, CMS
 /// signature and seal, the planned entitlements and the profile. FL_CHECK_FAILED when anything is off.
 int fl_check(fl_signed *app, int *machs, int *sealed, int *bundles, zs_error *err);
-/// Makes a running fl_check return early.
+/// Stops signing and makes a running fl_check return early. Reads of what isn't finished fail.
 void fl_cancel(fl_signed *app);
+/// A bundle's CodeResources, once everything is signed.
+const char *fl_seal(const fl_signed *app, int bundle, size_t *length);
 
 /// What signing took each bundle to be, to compare with how iOS's own plist reader sees it.
 typedef struct fl_bundle {

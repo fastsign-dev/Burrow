@@ -23,6 +23,8 @@ constexpr size_t kChunksPerCheckpoint = 4;
 constexpr int kMostChunks = 10, kFewChunks = 6; // per entry, in memory at once
 constexpr uint64_t kPadScan = 64 << 10;         // how far behind the load commands an edit may reach (MachOEdit)
 constexpr size_t kMostTail = 64 << 20;
+constexpr uint64_t kMostKept = 128 << 20;       // headers, page hashes and old signatures of all code: room for 10 GB of it
+constexpr uint64_t kMostUnpacked = 64ull << 30;
 
 } // namespace
 
@@ -181,8 +183,12 @@ static bool inDebugSymbols(const std::string& path)
     }
 }
 
-void Source::sniff(Entry& e)
+void Source::sniff(Entry& e, std::atomic<uint64_t>* budget)
 {
+    // Kept for as long as the app is open, and sized by what the file claims before any of it is unpacked.
+    auto charge = [&](uint64_t n) {
+        if (budget && budget->fetch_add(n) + n > kMostKept) throw Unsupported("has an unusual amount of code", e.path);
+    };
     if (e.type != Entry::FILE || e.size < 4) return;
     Reader r(e);
     uint8_t m[4];
@@ -203,6 +209,7 @@ void Source::sniff(Entry& e)
         auto grow = [&](size_t n) {
             size_t had = s.head.size();
             if (n <= had) return;
+            charge(n - had);
             s.head.resize(n);
             r.read((uint8_t*)&s.head[had], n - had);
         };
@@ -218,6 +225,7 @@ void Source::sniff(Entry& e)
         if (s.info.hasInfoPlist && s.info.infoSize) {
             const uint64_t from = s.info.infoOffset, to = from + s.info.infoSize;
             if (s.info.infoSize > 16 << 20) throw Unsupported("has an unusually large embedded Info.plist");
+            charge(s.info.infoSize);
             s.infoPlist.resize((size_t)s.info.infoSize);
             size_t fromHead = 0;
             if (from < s.head.size()) {
@@ -286,6 +294,7 @@ void Source::sniff(Entry& e)
         throw;
     }
     for (Slice& s : mach->slices) {
+        charge((s.info.codeLength + kPage - 1) / kPage * 32 + (s.length - s.bodyEnd));
         s.pages.resize((size_t)((s.info.codeLength + kPage - 1) / kPage) * 32);
         s.tail.resize((size_t)(s.length - s.bodyEnd));
     }
@@ -313,12 +322,14 @@ std::unique_ptr<Source> Source::open(const std::string& path)
     std::unique_ptr<Source> s(new Source);
     s->index(path);
     std::vector<std::unique_ptr<Unsupported>> bad(s->entries.size());
+    std::atomic<uint64_t> budget{0};
     // In blocks: most entries take microseconds.
     const size_t block = 32, blocks = (s->entries.size() + block - 1) / block;
     s->pool.each(blocks, [&](size_t b) {
         for (size_t i = b * block; i < std::min(s->entries.size(), (b + 1) * block); i++) {
-            try { sniff(*s->entries[i]); }
+            try { sniff(*s->entries[i], &budget); }
             catch (const Unsupported& u) { bad[i].reset(new Unsupported(u)); }
+            catch (const std::exception& x) { bad[i].reset(new Unsupported(x.what(), s->entries[i]->path)); }
         }
     });
     for (auto& b : bad) if (b) throw *b;
@@ -360,7 +371,7 @@ void Source::index(const std::string& path)
     if (count > size / 46) throw Unsupported("its zip directory is damaged");
 
     std::set<std::string> folders;
-    uint64_t at = offset;
+    uint64_t at = offset, totalPacked = 0, totalSize = 0;
     entries.reserve((size_t)count);
     for (uint64_t i = 0; i < count; i++) {
         if (dirEnd - at < 46 || le32(map_ + at) != 0x02014b50) throw Unsupported("its zip directory is damaged");
@@ -386,6 +397,7 @@ void Source::index(const std::string& path)
         }
         if (name.find_first_of(":\\") != std::string::npos) throw Unsupported("has an unusual path", name);
         if (!validUTF8(name)) throw Unsupported("has a name that isn't UTF-8", name);
+        if (name.find_first_of("\n\r\t") != std::string::npos) throw Unsupported("has a line break or tab in its name", name);
         if (flags & 1) throw Unsupported("is encrypted", name);
         if (flags & 0x20) throw Unsupported("is patched data", name);
         if (!folder && method != 0 && method != 8) throw Unsupported("uses an unsupported compression method", name);
@@ -431,6 +443,11 @@ void Source::index(const std::string& path)
         }
         const uint64_t data = local + 30 + nameLen + le16(l + 28);
         if (data > offset || e->packed > offset - data) throw Unsupported("runs past the end of the archive", name);
+        // Deflate packs 1032 to 1 at most, and no two files share their bytes. A bomb claims more.
+        if (!folder && method == 8 && e->size / 1032 > e->packed) throw Unsupported("claims to unpack to more than it can", name);
+        totalPacked += e->packed;
+        totalSize += e->size;
+        if (totalPacked > fileSize || totalSize > kMostUnpacked || e->size > kMostUnpacked) throw Unsupported("the archive claims to unpack to more than it can");
         e->data = map_ + data;
         const uint32_t mode = (madeBy >> 8) == 3 ? le32(c + 38) >> 16 : 0;
         if (folder) {
@@ -446,6 +463,7 @@ void Source::index(const std::string& path)
                 if (crc32(0, (const uint8_t*)e->link.data(), e->link.size()) != e->crc || memchr(e->link.data(), 0, e->link.size())) {
                     throw Unsupported("is a damaged symlink", name);
                 }
+                if (!validUTF8(e->link) || e->link.find_first_of("\n\r\t") != std::string::npos) throw Unsupported("is a symlink with an unusual target", name);
             } else if ((mode & S_IFMT) && (mode & S_IFMT) != S_IFREG) {
                 // Written as a regular file by the classic pipeline too, but too odd to guess about.
                 throw Unsupported("has an unusual file type", name);
@@ -538,8 +556,9 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     static void queue(Source& s, Entry& e)
     {
         s.pool.add(priorityOf(e), [&s, &e] {
-            if (s.cancel_) s.finished(e, Entry::FAILED, "cancelled");
-            else std::make_shared<Job>(s, e)->begin();
+            if (s.cancel_) { s.finished(e, Entry::FAILED, "cancelled"); return; }
+            auto job = std::make_shared<Job>(s, e);
+            job->guarded([&] { job->begin(); });
         });
     }
 
@@ -550,6 +569,13 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         if (app == std::string::npos) return false;
         for (const char* f : {"Watch/", "WatchKit/", "com.apple.WatchPlaceholder/", "AppClips/"}) if (!path.compare(app + 1, strlen(f), f)) return true;
         return false;
+    }
+
+    // Nothing may leave a pool thread. What can throw here is running out of memory.
+    template <class F> void guarded(F f)
+    {
+        try { f(); }
+        catch (const std::exception& x) { fail(x.what()); }
     }
 
     void begin()
@@ -606,8 +632,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
             if (buffer.size() < kChunk + 1 + kSlack) buffer.resize(kChunk + 1 + kSlack);
             uint8_t* op = buffer.data();
             auto r = inflate.run(op, buffer.data() + e.size + 1, buffer.data());
-            if (r != Inflate::DONE || (uint64_t)(op - buffer.data()) != e.size) { end("its compressed data is damaged"); return; }
-            if (inflate.consumed() != e.packed) { end("has data behind its compressed contents"); return; }
+            if (r != Inflate::DONE || (uint64_t)(op - buffer.data()) != e.size) { done("its compressed data is damaged"); return; }
+            if (inflate.consumed() != e.packed) { done("has data behind its compressed contents"); return; }
             p = buffer.data();
         }
         const size_t n = (size_t)e.size;
@@ -620,7 +646,14 @@ struct Source::Job : std::enable_shared_from_this<Job> {
                 for (auto& m : e.midstates) if (sl.bodyLength()) m.digests.add(p + sl.offset + sl.head.size(), (size_t)sl.bodyLength());
             }
         } else whole.add(p, n);
-        end("");
+        done("");
+    }
+
+    // The end of a file that had no chunks.
+    void done(const std::string& why)
+    {
+        { std::lock_guard<std::mutex> g(lock); over = true; }
+        end(why);
     }
 
     // Page hashes and the old signature, for whatever part of the slices this chunk covers.
@@ -756,7 +789,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         }
         if (resume) {
             auto self = shared_from_this();
-            s.pool.add(priority + 1, [self] { self->step(); });
+            s.pool.add(priority + 1, [self] { self->guarded([&] { self->step(); }); });
         } else settle();
     }
 
