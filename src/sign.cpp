@@ -89,6 +89,33 @@ bool hasRoom(const Slice& s, const MachHead& h, uint64_t blob)
 
 const char* kEmptyEntitlements = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
 
+// The classic plist reader takes UTF-8 without a byte order mark. iOS reads more than that, and the two must agree on
+// what a bundle is.
+bool plainPlist(const std::string& s)
+{
+    if (s.empty() || !s.compare(0, 8, "bplist00")) return true;
+    if (s.find('\0') != std::string::npos) return false;
+    const size_t at = s.find_first_not_of(" \t\r\n");
+    if (at == std::string::npos || s[at] != '<') return false;
+    if (s.compare(at, 5, "<?xml")) return true;
+    std::string line = s.substr(at, std::min(s.find("?>", at), s.size()) - at);
+    std::transform(line.begin(), line.end(), line.begin(), [](unsigned char c) { return (char)tolower(c); });
+    return line.find("encoding") == std::string::npos || line.find("utf-8") != std::string::npos;
+}
+
+// Entitlements the DER encoder has no form for.
+bool encodable(const jvalue& v)
+{
+    if (v.is_array()) { for (size_t i = 0; i < v.size(); i++) if (!encodable(v[(int)i])) return false; return true; }
+    if (v.is_object()) {
+        std::vector<std::string> keys;
+        v.get_keys(keys);
+        for (auto& k : keys) if (!encodable(v[k])) return false;
+        return true;
+    }
+    return v.is_bool() || v.is_int() || v.is_string() || v.is_data();
+}
+
 std::string embeddedIdentifier(const std::string& plist)
 {
     if (plist.empty()) return "";
@@ -123,6 +150,10 @@ std::vector<std::string> likelyHeads(const Entry& e, const Identity* identity)
 Signing::Signing(Source& source, Request request) : source_(source), req_(std::move(request)), signer_(req_.identity->stamp())
 {
     source_.newRound();
+    for (auto& e : req_.entitlements) {
+        jvalue v;
+        if (!e.second.empty() && (!v.read_plist(e.second) || !v.is_object() || !encodable(v))) throw Unsupported("has entitlements that can't be encoded", e.first);
+    }
     collect();
     findBundles();
     findMachs();
@@ -330,6 +361,7 @@ void Signing::findBundles()
         Found f;
         f.path = path;
         f.plist = text(path + "/Info.plist");
+        if (!plainPlist(f.plist)) throw Unsupported("has an Info.plist in an unusual encoding", path);
         jvalue jv;
         jv.read_plist(f.plist);
         f.id = jv["CFBundleIdentifier"].as_string();
