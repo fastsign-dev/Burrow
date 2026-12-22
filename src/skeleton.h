@@ -29,6 +29,7 @@ private:
     const std::string folder_;
     std::string mark_;                                           // random bytes that show a hole is still ours
     std::map<std::string, Item> items_;
+    std::set<std::string> plain_;                                // every folder of the app, written or not
 };
 
 } // namespace flash

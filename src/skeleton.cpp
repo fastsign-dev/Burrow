@@ -1,6 +1,7 @@
 #include "skeleton.h"
 #include "../upstream/common/common.h"
 #include "../upstream/common/json.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <dirent.h>
@@ -54,6 +55,18 @@ bool wanted(const std::string& path)
     return name == "Info.plist" || name == "InfoPlist.strings" || name == "InfoPlist.loctable" || name == "embedded.mobileprovision";
 }
 
+// By its name: the kinds BundleHygiene and the planner look at.
+bool isBundle(const std::string& path)
+{
+    const std::string name = baseName(path);
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = name.substr(dot + 1);
+    for (char& c : ext) if (c >= 'A' && c <= 'Z') c += 32;
+    for (const char* kind : {"app", "appex", "xpc", "framework", "bundle", "xctest", "appexpt"}) if (ext == kind) return true;
+    return false;
+}
+
 } // namespace
 
 void Skeleton::failed(const std::string& path) const
@@ -72,35 +85,55 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
             items_[need[i]] = Item{nullptr};
         }
     };
+    // A folder counts when it could be a bundle, or is one of the app's own. A big app has thousands that don't.
+    auto need = [&](const std::string& path) {
+        for (std::string p = path; !p.empty() && !items_.count(p) && plain_.insert(p).second; p = parentOf(p))
+            if (std::count(p.begin(), p.end(), '/') < 3 || baseName(p).find('.') != std::string::npos) return addFolder(p);
+    };
     if (mkdir(folder_.c_str(), 0755) && errno != EEXIST) failed("");
-    for (Entry* e : source_.folders) addFolder(e->path);
+    for (Entry* e : source_.folders) need(e->path);
     std::string last;
     for (Entry* e : source_.sorted) {
         const std::string parent = parentOf(e->path);
-        if (parent != last) { addFolder(parent); last = parent; }
+        if (parent != last) { need(parent); last = parent; }
     }
     auto addFile = [&](Entry* e) {
         if (items_.count(e->path)) return;
+        addFolder(parentOf(e->path));
         Item item{e};
         write(e->path, *e, item);
         items_[e->path] = item;
     };
+    std::vector<std::string> indirect;
     for (Entry* e : source_.sorted) {
         if (e->type == Entry::LINK) {
+            addFolder(parentOf(e->path));
             if (symlink(e->link.c_str(), (folder_ + "/" + e->path).c_str())) failed(e->path);
             items_[e->path] = Item{e};
             continue;
         }
         const bool plist = baseName(e->path) == "Info.plist";
         if (e->machMagic || e->mach || wanted(e->path)) addFile(e);
-        if (!plist || e->size > 16 << 20) continue;
+        if (!plist) continue;
         // An executable that isn't code decides what happens to its bundle, so it must be there too.
+        const std::string bundle = parentOf(e->path);
         jvalue v;
-        if (!v.read_plist(source_.contents(*e))) continue;
+        if (e->size > 16 << 20 || !v.read_plist(source_.contents(*e))) {
+            if (isBundle(bundle)) throw Unsupported("can't be read by the signer", e->path);
+            continue;
+        }
         const std::string exe = v["CFBundleExecutable"].as_cstr();
         if (exe.empty()) continue;
-        auto it = source_.byPath.find(parentOf(e->path) + "/" + exe);
+        const std::string path = bundle + "/" + exe;
+        auto it = source_.byPath.find(path);
         if (it != source_.byPath.end() && it->second->type == Entry::FILE) addFile(it->second);
+        else if (plain_.count(path)) addFolder(path);
+        else if (it != source_.byPath.end() || exe.find('/') != std::string::npos) indirect.push_back(path);
+    }
+    // One reached through links may be there for the unpacked app and not here.
+    for (auto& path : indirect) {
+        struct stat st;
+        if (stat((folder_ + "/" + path).c_str(), &st)) throw Unsupported("names an executable that can't be followed", parentOf(path));
     }
 }
 
@@ -175,7 +208,7 @@ Edits Skeleton::edits() const
                 if (old && old->entry) throw Unsupported("became a folder", path);
                 if (!old) {
                     if (source_.byPath.count(path)) throw Unsupported("is both a file and a folder", path);
-                    out.folders.insert(path);
+                    if (!plain_.count(path)) out.folders.insert(path);
                 }
                 todo.push_back(path);
                 continue;
@@ -192,6 +225,7 @@ Edits Skeleton::edits() const
             if (f.fd < 0) throw Unsupported("couldn't be read back", path);
             const uint64_t size = (uint64_t)st.st_size;
             if (!old) {
+                if (plain_.count(path)) throw Unsupported("became a file", path);
                 // A name the skeleton left out is replaced; anything else is new.
                 out.files[path] = slurp(f.fd, path, size);
                 continue;
