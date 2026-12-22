@@ -155,6 +155,7 @@ Edits Skeleton::edits() const
         return s;
     };
     std::vector<std::string> todo{"Payload"};
+    seen.insert("Payload");
     while (!todo.empty()) {
         const std::string dir = todo.back();
         todo.pop_back();

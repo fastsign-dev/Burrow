@@ -34,6 +34,8 @@ int fl_open(const char *ipa_path, const fl_identity *identity, fl_source **out, 
 void fl_close(fl_source *source);
 /// Bytes hashed so far and in all.
 void fl_progress(const fl_source *source, uint64_t *done, uint64_t *total);
+/// What the app takes on disk once it is unpacked, in 4 KB blocks.
+uint64_t fl_unpacked(const fl_source *source);
 /// Blocks until everything is hashed. FL_UNSUPPORTED when the IPA is damaged.
 int fl_wait(fl_source *source, zs_error *err);
 /// Every path with a byte outside ASCII, each ended by a NUL. Free with zs_free.

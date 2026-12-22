@@ -107,6 +107,13 @@ extern "C" void fl_progress(const fl_source* source, uint64_t* done, uint64_t* t
     *total = source->source->hashTotal;
 }
 
+extern "C" uint64_t fl_unpacked(const fl_source* source)
+{
+    uint64_t n = 0;
+    for (auto& e : source->source->entries) n += e->type == Entry::FILE ? (e->size + 4095) / 4096 * 4096 : 4096;
+    return n;
+}
+
 extern "C" int fl_wait(fl_source* source, zs_error* err)
 {
     return guarded(err, [&] { source->source->waitAll(); return (int)ZS_OK; });
