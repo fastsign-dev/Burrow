@@ -14,16 +14,21 @@ using namespace flash;
 
 struct fl_identity { std::shared_ptr<Identity> identity; };
 
-struct fl_source { std::shared_ptr<Source> source; };
+struct fl_source {
+    std::shared_ptr<Source> source;
+    std::shared_ptr<CheckMemory> memory;      // what checking has established about the original
+};
 
 struct fl_tree {
     std::shared_ptr<Source> source;
+    std::shared_ptr<CheckMemory> memory;
     std::unique_ptr<Skeleton> skeleton;
     std::string app;                         // Payload/X.app
 };
 
 struct fl_signed {
     std::shared_ptr<Source> source;
+    std::shared_ptr<CheckMemory> memory;
     std::unique_ptr<Signing> signing;
     std::unique_ptr<Ipa> ipa;
     std::map<std::string, std::string> entitlements;
@@ -95,7 +100,7 @@ extern "C" int fl_open(const char* path, const fl_identity* identity, fl_source*
         std::shared_ptr<Identity> id = identity ? identity->identity : nullptr;
         s->predictHeads = [id](const Entry& e) { return likelyHeads(e, id.get()); };
         s->start();
-        *out = new fl_source{s};
+        *out = new fl_source{s, std::make_shared<CheckMemory>()};
         return (int)ZS_OK;
     });
 }
@@ -144,6 +149,7 @@ extern "C" int fl_tree_make(fl_source* source, const char* folder, fl_tree** out
     return guarded(err, [&] {
         std::unique_ptr<fl_tree> t(new fl_tree);
         t->source = source->source;
+        t->memory = source->memory;
         t->skeleton.reset(new Skeleton(*t->source, folder));
         *out = t.release();
         return (int)ZS_OK;
@@ -162,6 +168,7 @@ extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_requ
     return guarded(err, [&] {
         std::unique_ptr<fl_signed> a(new fl_signed);
         a->source = tree->source;
+        a->memory = tree->memory;
         const std::string app = a->source->appPath();
         Request q;
         q.identity = identity->identity;
@@ -241,6 +248,11 @@ extern "C" int fl_check(fl_signed* app, int* machs, int* sealed, int* bundles, z
         q.entitlements = app->entitlements;
         q.profile = app->profile;
         q.cancel = &app->cancel;
+        // An IPA that was changed on disk is read again from end to end.
+        if (app->source->untouched()) {
+            q.memory = app->memory.get();
+            q.parts = [app](uint64_t at, uint64_t n) { return app->ipa->parts(at, n); };
+        }
         const CheckResult r = checkIpa(q);
         if (machs) *machs = (int)r.machs;
         if (sealed) *sealed = (int)r.sealed;

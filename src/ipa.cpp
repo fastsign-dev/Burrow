@@ -196,6 +196,20 @@ void Ipa::read(uint64_t offset, uint8_t* to, size_t n)
     if (n) memcpy(to, directory().data() + (offset - directoryStart_), n);
 }
 
+std::vector<Part> Ipa::parts(uint64_t offset, uint64_t n)
+{
+    auto i = std::upper_bound(items_.begin(), items_.end(), offset, [](uint64_t o, const Item& x) { return o < x.start; });
+    if (i == items_.begin() || (--i)->start + i->header != offset || i->packed != n || !n) return {};
+    const Node& x = s_.nodes[(size_t)i->node];
+    if (x.type != Entry::FILE || x.seal >= 0 || x.entry->owned) return {};
+    if (x.mach < 0) return {{x.entry->data, 0, n}};
+    std::vector<Part> out;
+    for (const Piece& p : s_.machs[(size_t)x.mach]->pieces) {
+        if (p.length) out.push_back({p.kind == Piece::SOURCE ? x.entry : nullptr, p.offset, p.length});
+    }
+    return out;
+}
+
 bool Ipa::write(const std::string& path)
 {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);

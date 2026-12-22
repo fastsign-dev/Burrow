@@ -350,6 +350,19 @@ std::unique_ptr<Source> Source::open(const std::string& path)
     return s;
 }
 
+bool Source::untouched() const
+{
+    struct stat st;
+    if (stat(path_.c_str(), &st)) return false;
+#ifdef __APPLE__
+    const auto &a = st.st_mtimespec, &b = opened_.st_mtimespec, &c = st.st_ctimespec, &d = opened_.st_ctimespec;
+#else
+    const auto &a = st.st_mtim, &b = opened_.st_mtim, &c = st.st_ctim, &d = opened_.st_ctim;
+#endif
+    return st.st_ino == opened_.st_ino && st.st_dev == opened_.st_dev && st.st_size == opened_.st_size && a.tv_sec == b.tv_sec &&
+           a.tv_nsec == b.tv_nsec && c.tv_sec == d.tv_sec && c.tv_nsec == d.tv_nsec;
+}
+
 void Source::index(const std::string& path)
 {
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -357,6 +370,8 @@ void Source::index(const std::string& path)
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 22) { close(fd); throw Unsupported("the file isn't a readable zip archive"); }
     fileSize = (uint64_t)st.st_size;
+    path_ = path;
+    opened_ = st;
     void* m = mmap(nullptr, (size_t)fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (m == MAP_FAILED) throw Unsupported("couldn't map the archive");

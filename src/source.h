@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -123,6 +124,7 @@ public:
     std::vector<std::unique_ptr<Entry>> entries;       // Payload/ only, archive order
     std::map<std::string, Entry*> byPath;              // files and links
     std::vector<Entry*> sorted, folders;               // files and links by path; folders that have an entry
+    bool untouched() const;                            // the IPA at the path is still the file that was opened
     uint64_t fileSize = 0, hashTotal = 0;              // hashTotal: plain bytes of all files
     std::string appPath() const;                       // Payload/X.app, the first one; "" when there is none
 
@@ -172,6 +174,8 @@ private:
     void finished(Entry& e, int state, std::string error);
 
     const uint8_t* map_ = nullptr;
+    std::string path_;
+    struct stat opened_;
     std::vector<std::unique_ptr<Entry>> extra_;
     std::unordered_map<std::string, std::shared_ptr<Signed>> signed_;
     int round_ = 0;
