@@ -531,7 +531,17 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     bool paused = false, produceDone = false, over = false;
     std::string error;
 
-    Job(Source& s, Entry& e) : s(s), e(e), priority(leftOut(e.path) ? 0 : (e.mach ? 1ull << 48 : 0) + e.size) {}
+    Job(Source& s, Entry& e) : s(s), e(e), priority(priorityOf(e)) {}
+
+    static uint64_t priorityOf(const Entry& e) { return leftOut(e.path) ? 0 : (e.mach ? 1ull << 48 : 0) + e.size; }
+    // Made only when its turn comes: a decoder is 14 KB, and big apps have 20,000 files.
+    static void queue(Source& s, Entry& e)
+    {
+        s.pool.add(priorityOf(e), [&s, &e] {
+            if (s.cancel_) s.finished(e, Entry::FAILED, "cancelled");
+            else std::make_shared<Job>(s, e)->begin();
+        });
+    }
 
     // Parts FastSign never signs along: hashed last, in case they are kept after all.
     static bool leftOut(const std::string& path)
@@ -832,8 +842,7 @@ void Source::start()
     unfinished_ += n;
     for (auto& e : entries) {
         if (e->type != Entry::FILE) { e->state = Entry::READY; continue; }
-        auto job = std::make_shared<Job>(*this, *e);
-        pool.add(job->priority, [job] { job->begin(); });
+        Job::queue(*this, *e);
     }
 }
 
@@ -858,8 +867,7 @@ Entry& Source::add(const std::string& path, const std::string& bytes, uint32_t m
     sniff(e);
     extra_.push_back(std::move(entry));
     unfinished_++;
-    auto job = std::make_shared<Job>(*this, e);
-    pool.add(job->priority, [job] { job->begin(); });
+    Job::queue(*this, e);
     return e;
 }
 
