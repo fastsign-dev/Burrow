@@ -10,7 +10,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -19,7 +18,8 @@ namespace flash {
 // Thrown for anything this engine leaves to the classic pipeline: input it doesn't take, or input that is damaged.
 struct Unsupported {
     std::string reason, file;
-    Unsupported(std::string r, std::string f = "") : reason(std::move(r)), file(std::move(f)) {}
+    bool damaged;                  // the IPA is broken, so no signer can do anything with it
+    Unsupported(std::string r, std::string f = "", bool d = false) : reason(std::move(r)), file(std::move(f)), damaged(d) {}
 };
 
 // What signing needs from one Mach-O header (little-endian, 32 or 64 bit).
@@ -84,6 +84,7 @@ struct Entry {
 
     bool machMagic = false;        // starts with a Mach-O or fat magic (such files get mode 0755)
     bool debugSymbols = false;     // inside a .dSYM folder: never signed
+    bool watch = false;            // part of a Watch app, which never goes along: neither looked at nor hashed
     std::unique_ptr<Mach> mach;    // set when it is code to sign
 
     enum State { WAITING, RUNNING, READY, FAILED };
@@ -92,6 +93,7 @@ struct Entry {
     std::vector<Midstate> midstates;
     std::vector<std::unique_ptr<Checkpoint>> checkpoints;
     std::string error;
+    bool damaged = false;          // failed because the file is broken
     std::shared_ptr<void> owned;   // backing memory for entries that don't come from the IPA
 };
 
@@ -111,27 +113,26 @@ private:
     std::unique_ptr<Inflate> inf_;
     std::vector<uint8_t> buf_;
     size_t have_ = 0, used_ = 0;                       // decoded and consumed bytes after the window
-    size_t history_ = 0;
+    size_t history_ = 0, room_ = 0;                    // room_: plain bytes `buf_` has space for
     bool done_ = false;
 };
 
 class Source {
 public:
     ~Source();
-    // Maps the IPA, reads its directory and finds the Mach-Os. Throws Unsupported.
-    static std::unique_ptr<Source> open(const std::string& path);
+    // Asked just before a Mach-O is hashed: what it may start with once signed (all bytes in front of the unchanged
+    // code). Only for files that are `simple`.
+    typedef std::function<std::vector<std::string>(const Entry&)> Predict;
+    // Maps the IPA, reads its directory, finds the Mach-Os and hashes everything in the background, each file from the
+    // moment it has been looked at. Throws Unsupported.
+    static std::unique_ptr<Source> open(const std::string& path, Predict predict = nullptr);
 
     std::vector<std::unique_ptr<Entry>> entries;       // Payload/ only, archive order
     std::map<std::string, Entry*> byPath;              // files and links
     std::vector<Entry*> sorted, folders;               // files and links by path; folders that have an entry
-    bool untouched() const;                            // the IPA at the path is still the file that was opened
     uint64_t fileSize = 0, hashTotal = 0;              // hashTotal: plain bytes of all files
     std::string appPath() const;                       // Payload/X.app, the first one; "" when there is none
 
-    // Asked just before a Mach-O is hashed: what it may start with once signed (all bytes in front of
-    // the unchanged code). Only for files that are `simple`. Set before `start`.
-    std::function<std::vector<std::string>(const Entry&)> predictHeads;
-    void start();                                      // queues hashing for everything
     void wait(Entry& e);                               // blocks until hashed; throws Unsupported on damage
     void waitAll();
     // Calls `f` once the entry is hashed or has failed, at once when it already is. `f` runs on whichever thread gets
@@ -145,7 +146,7 @@ public:
     bool demandHeads(Entry& e, std::vector<std::string> heads);
 
     // Random access to plain bytes. Large Mach-Os decode from checkpoints, ahead of the reader and in parallel.
-    void read(Entry& e, uint64_t offset, uint8_t* to, size_t n);
+    void read(Entry& e, uint64_t offset, uint8_t* to, size_t n, bool ahead = true);
     std::string contents(Entry& e);                    // small files
 
     static void sniff(Entry& e, std::atomic<uint64_t>* budget = nullptr);                      // fills machMagic and mach
@@ -171,11 +172,11 @@ private:
     struct Job;
     friend struct Job;
     void index(const std::string& path);
+    void hash(Entry& e);                               // queues it
     void finished(Entry& e, int state, std::string error);
 
     const uint8_t* map_ = nullptr;
-    std::string path_;
-    struct stat opened_;
+    Predict predict_;
     std::vector<std::unique_ptr<Entry>> extra_;
     std::unordered_map<std::string, std::shared_ptr<Signed>> signed_;
     int round_ = 0;

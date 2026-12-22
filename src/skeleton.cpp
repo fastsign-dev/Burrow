@@ -91,9 +91,10 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
             if (std::count(p.begin(), p.end(), '/') < 3 || baseName(p).find('.') != std::string::npos) return addFolder(p);
     };
     if (mkdir(folder_.c_str(), 0755) && errno != EEXIST) failed("");
-    for (Entry* e : source_.folders) need(e->path);
+    for (Entry* e : source_.folders) if (!e->watch) need(e->path);
     std::string last;
     for (Entry* e : source_.sorted) {
+        if (e->watch) continue;
         const std::string parent = parentOf(e->path);
         if (parent != last) { need(parent); last = parent; }
     }
@@ -106,7 +107,13 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
     };
     std::vector<std::string> indirect;
     for (Entry* e : source_.sorted) {
+        if (e->watch) continue;
         if (e->type == Entry::LINK) {
+            // Before it exists: what edits the stand-in writes through links.
+            const std::string to = follow(e->path);
+            auto file = source_.byPath.find(to);
+            if (file != source_.byPath.end()) addFile(file->second);
+            else if (!to.empty()) addFolder(to);
             addFolder(parentOf(e->path));
             if (symlink(e->link.c_str(), (folder_ + "/" + e->path).c_str())) failed(e->path);
             items_[e->path] = Item{e};
@@ -135,6 +142,36 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
         struct stat st;
         if (stat((folder_ + "/" + path).c_str(), &st)) throw Unsupported("names an executable that can't be followed", parentOf(path));
     }
+}
+
+std::string Skeleton::follow(const std::string& link) const
+{
+    std::vector<std::string> todo{link}, done;
+    for (int hops = 0; !todo.empty();) {
+        const std::string rest = todo.back();
+        todo.pop_back();
+        const size_t slash = rest.find('/');
+        const std::string part = rest.substr(0, slash);
+        if (slash != std::string::npos) todo.push_back(rest.substr(slash + 1));
+        if (part.empty() || part == ".") continue;
+        if (part == "..") {
+            if (done.size() <= 2) throw Unsupported("is a symlink that leaves the app", link);
+            done.pop_back();
+            continue;
+        }
+        done.push_back(part);
+        std::string at;
+        for (auto& d : done) at += (at.empty() ? "" : "/") + d;
+        auto it = source_.byPath.find(at);
+        if (it == source_.byPath.end() || it->second->type != Entry::LINK) continue;
+        if (done.size() <= 2) throw Unsupported("is a symlink outside the app", at);
+        if (it->second->link[0] == '/' || ++hops > 40) throw Unsupported("is a symlink that leaves the app", link);
+        done.pop_back();
+        todo.push_back(it->second->link);
+    }
+    std::string to;
+    for (auto& d : done) to += (to.empty() ? "" : "/") + d;
+    return source_.byPath.count(to) || plain_.count(to) || items_.count(to) ? to : "";
 }
 
 void Skeleton::write(const std::string& path, const Entry& e, Item& item)

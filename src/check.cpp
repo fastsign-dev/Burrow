@@ -2,6 +2,8 @@
 #include "../upstream/common/common.h"
 #include "../upstream/common/json.h"
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -16,6 +18,10 @@
 #include <unordered_map>
 #include <vector>
 #include <zlib.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 
 namespace flash {
 
@@ -44,18 +50,25 @@ struct File {
     uint64_t packed = 0, size = 0, data = 0;
     std::string link;
     bool code = false;           // a Mach-O the app would load
-    uint8_t head[4] = {0};       // its first bytes
+    uint8_t head[16] = {0};      // its first bytes
     uint8_t sha256[32];
     bool hashed = false;
     std::string entitlements;    // of its first slice, as signed
     // Slots 1 and 3 of every code directory: Info.plist and CodeResources.
     std::vector<std::string> infoSlots, sealSlots;
-    std::vector<Part> parts;                                     // what it is made of, when that is known
-    std::vector<uint64_t> starts;                                // where each part begins
 };
 
+// Whether iOS could load a file that starts with a Mach-O header as code. It can't load an object file, or code for a GPU.
+bool loads(const uint8_t* h)
+{
+    const uint32_t cpu = le32(h + 4), kind = le32(h + 12);
+    const bool known = cpu == 7 || cpu == 0x1000007 || cpu == 12 || cpu == 0x100000c || cpu == 0x200000c;
+    return known && kind != 1;
+}
+
 constexpr size_t kStep = 1 << 20;
-constexpr uint64_t kSplit = 8 << 20;
+constexpr uint64_t kBlock = 2 << 20;          // of a large Mach-O; the server unpacks code in stretches of the same size
+constexpr uint64_t kAhead = 12;               // blocks that may wait for the ones before them
 
 class Checker {
 public:
@@ -64,6 +77,7 @@ public:
     void run()
     {
         directory();
+        findOwn();
         std::vector<std::function<void()>> tasks;
         for (auto& f : files_) if (f.kind != File::FOLDER) plan(f, tasks);
         parallel(tasks);
@@ -80,12 +94,6 @@ public:
         out_.sealed = sealed_;
         auto it = byPath_.find(app_ + "/embedded.mobileprovision");
         if (it == byPath_.end() || text(*it->second) != req_.profile) throw Problem{"The provisioning profile isn't embedded.", "embedded.mobileprovision"};
-        if (!req_.memory) return;
-        std::lock_guard<std::mutex> g(req_.memory->lock);
-        for (auto& x : plains_) req_.memory->plain[x.first] = x.second;
-        for (auto& x : crcs_) req_.memory->crcs[x.first] = x.second;
-        for (auto& x : pages_) req_.memory->pages[x.first] = x.second;
-        for (auto& x : wholes_) req_.memory->wholes[x.first] = x.second;
     }
 
 private:
@@ -98,13 +106,9 @@ private:
     std::string app_;
     std::vector<Bundle> bundles_;
     size_t own_ = 0;                 // the app itself in bundles_
+    const File* unsealed_ = nullptr; // the app's own executable, which no seal lists, so it needs no hash of its own
     std::atomic<size_t> sealed_{0};
-    // For the memory, once everything has passed.
-    std::mutex learning_;
-    std::map<CheckMemory::PlainKey, CheckMemory::Plain> plains_;
-    std::map<CheckMemory::RunKey, uint32_t> crcs_;
-    std::map<CheckMemory::PagesKey, std::string> pages_;
-    std::map<std::string, CheckMemory::Whole> wholes_;
+    std::atomic<bool> stop_{false};  // something was wrong: whoever waits for a block gives up
 
     void read(uint64_t at, void* to, size_t n)
     {
@@ -119,15 +123,17 @@ private:
         std::atomic<size_t> next{0};
         std::mutex lock;
         std::exception_ptr bad;
-        std::atomic<bool> stop{false};
         auto work = [&] {
             ZLog::Quiet quiet;
-            for (size_t i; !stop && (i = next.fetch_add(1)) < tasks.size();) {
+#if defined(__APPLE__)
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+            for (size_t i; !stop_ && (i = next.fetch_add(1)) < tasks.size();) {
                 try { tasks[i](); }
                 catch (...) {
                     std::lock_guard<std::mutex> g(lock);
                     if (!bad) bad = std::current_exception();
-                    stop = true;
+                    stop_ = true;
                 }
             }
         };
@@ -249,12 +255,25 @@ private:
 
     // ---- Files
 
+    // A guess from the app's Info.plist. A wrong one costs a second read: every file a seal lists is hashed by the end.
+    void findOwn()
+    {
+        auto it = byPath_.find(app_ + "/Info.plist");
+        if (it == byPath_.end() || it->second->kind != File::REGULAR || it->second->size > 16 << 20) return;
+        jvalue v;
+        v.read_plist(text(*it->second));
+        it = byPath_.find(app_ + "/" + v["CFBundleExecutable"].as_cstr());
+        if (it != byPath_.end()) unsealed_ = it->second;
+    }
+
     void plan(File& f, std::vector<std::function<void()>>& tasks)
     {
         uint8_t m[4] = {0};
         if (f.kind == File::REGULAR && f.method == 0 && f.size >= 4) read(f.data, m, 4);
         const uint32_t le = le32(m), be = be32(m);
-        if (le == 0xfeedfacf || le == 0xfeedface || be == 0xcafebabe) {
+        uint8_t h[16];
+        if ((le == 0xfeedfacf || le == 0xfeedface) && f.size >= 28) read(f.data, h, 16);
+        if (((le == 0xfeedfacf || le == 0xfeedface) && (f.size < 28 || loads(h))) || be == 0xcafebabe) {
             if (mach(f, tasks)) return;
         }
         tasks.push_back([this, &f] { plain(f); });
@@ -303,112 +322,6 @@ private:
         if (z.avail_in || at != f.packed) throw Problem{"A file has data behind its compressed contents.", shown(f.path)};
     }
 
-    // What a file starts and ends with in the zip, so that a remembered file is still seen where it is now.
-    uint32_t sample(const File& f)
-    {
-        uint8_t b[512];
-        uint32_t crc = 0;
-        const size_t n = (size_t)std::min<uint64_t>(sizeof(b), f.packed);
-        for (uint64_t at : {(uint64_t)0, f.packed / 2 - std::min<uint64_t>(f.packed / 2, n / 2), f.packed - n}) {
-            read(f.data + at, b, n);
-            crc = (uint32_t)::crc32(crc, b, (uInt)n);
-        }
-        return crc;
-    }
-
-    static CheckMemory::RunKey runKey(const Part& p) { return CheckMemory::RunKey{p.source, p.offset, p.length}; }
-
-    // A Mach-O's checksum and hash from its new bytes and what is known about the rest. False when it has to be read.
-    bool recall(File& f)
-    {
-        if (f.parts.empty()) return false;
-        std::vector<uint32_t> crcs(f.parts.size());
-        {
-            std::lock_guard<std::mutex> g(req_.memory->lock);
-            for (size_t i = 0; i < f.parts.size(); i++) {
-                if (!f.parts[i].source) continue;
-                auto known = req_.memory->crcs.find(runKey(f.parts[i]));
-                if (known == req_.memory->crcs.end()) return false;
-                crcs[i] = known->second;
-            }
-        }
-        uint32_t crc = 0;
-        for (size_t i = 0; i < f.parts.size(); i++) {
-            const Part& p = f.parts[i];
-            if (!p.source) {
-                Bytes b((size_t)std::min<uint64_t>(kStep, p.length));
-                for (uint64_t at = 0; at < p.length; at += b.size()) {
-                    const size_t n = (size_t)std::min<uint64_t>(b.size(), p.length - at);
-                    read(f.data + f.starts[i] + at, b.data(), n);
-                    crcs[i] = (uint32_t)::crc32(crcs[i], b.data(), (uInt)n);
-                }
-            }
-            crc = (uint32_t)crc32_combine(crc, crcs[i], (z_off_t)p.length);
-        }
-        finish(f, crc, f.size);
-        const std::string key = recipe(f);
-        std::lock_guard<std::mutex> g(req_.memory->lock);
-        auto w = req_.memory->wholes.find(key);
-        if (w == req_.memory->wholes.end()) return true;
-        memcpy(f.sha256, w->second.sha256, 32);
-        f.hashed = true;
-        return true;
-    }
-
-    // Two files with the same recipe have the same bytes.
-    std::string recipe(const File& f)
-    {
-        SHA256_CTX c;
-        SHA256_Init(&c);
-        for (size_t i = 0; i < f.parts.size(); i++) {
-            const Part& p = f.parts[i];
-            const uint64_t v[3] = {(uint64_t)(uintptr_t)p.source, p.source ? p.offset : 0, p.length};
-            SHA256_Update(&c, v, sizeof(v));
-            if (p.source) continue;
-            Bytes b((size_t)std::min<uint64_t>(kStep, p.length));
-            for (uint64_t at = 0; at < p.length; at += b.size()) {
-                const size_t n = (size_t)std::min<uint64_t>(b.size(), p.length - at);
-                read(f.data + f.starts[i] + at, b.data(), n);
-                SHA256_Update(&c, b.data(), n);
-            }
-        }
-        std::string d(32, 0);
-        SHA256_Final((uint8_t*)&d[0], &c);
-        return d;
-    }
-
-    // Reads a Mach-O from end to end, like `whole`, and notes the checksum of every unchanged part on the way.
-    void learn(File& f)
-    {
-        uint32_t crc = 0;
-        SHA256_CTX c;
-        SHA256_Init(&c);
-        std::vector<uint32_t> crcs(f.parts.size());
-        Bytes b(kStep);
-        for (size_t i = 0; i < f.parts.size(); i++) {
-            for (uint64_t at = 0; at < f.parts[i].length; at += b.size()) {
-                const size_t n = (size_t)std::min<uint64_t>(b.size(), f.parts[i].length - at);
-                read(f.data + f.starts[i] + at, b.data(), n);
-                crc = (uint32_t)::crc32(crc, b.data(), (uInt)n);
-                crcs[i] = (uint32_t)::crc32(crcs[i], b.data(), (uInt)n);
-                SHA256_Update(&c, b.data(), n);
-            }
-        }
-        finish(f, crc, f.size);
-        SHA256_Final(f.sha256, &c);
-        f.hashed = true;
-        const std::string key = recipe(f);
-        std::lock_guard<std::mutex> g(learning_);
-        memcpy(wholes_[key].sha256, f.sha256, 32);
-        for (size_t i = 0; i < f.parts.size(); i++) if (f.parts[i].source) crcs_[runKey(f.parts[i])] = crcs[i];
-    }
-
-    void code(File& f)
-    {
-        if (f.parts.empty()) whole(f, true);
-        else if (!recall(f)) learn(f);
-    }
-
     void whole(File& f, bool hash)
     {
         uint32_t crc = (uint32_t)::crc32(0, nullptr, 0);
@@ -417,7 +330,7 @@ private:
         SHA256_Init(&c);
         stream(f, [&](const uint8_t* p, size_t n) {
             crc = (uint32_t)::crc32(crc, p, (uInt)n);
-            for (uint64_t i = size; i < 4 && i - size < n; i++) f.head[i] = p[i - size];
+            for (uint64_t i = size; i < sizeof(f.head) && i - size < n; i++) f.head[i] = p[i - size];
             if (hash) SHA256_Update(&c, p, n);
             if (f.kind == File::LINK) f.link.append((const char*)p, n);
             size += n;
@@ -429,36 +342,10 @@ private:
 
     void plain(File& f)
     {
-        std::vector<Part> parts;
-        if (req_.memory && f.kind == File::REGULAR && !f.code) parts = req_.parts(f.data, f.packed);
-        const bool copied = parts.size() == 1 && parts[0].source && parts[0].length == f.packed;
-        CheckMemory::PlainKey key;
-        CheckMemory::Plain x;
-        if (copied) {
-            key = CheckMemory::PlainKey{parts[0].source, f.packed, f.size, f.method};
-            x.sample = sample(f);
-            std::unique_lock<std::mutex> g(req_.memory->lock);
-            auto known = req_.memory->plain.find(key);
-            if (known != req_.memory->plain.end() && known->second.sample == x.sample) {
-                memcpy(f.head, known->second.head, 4);
-                memcpy(f.sha256, known->second.sha256, 32);
-                f.hashed = true;
-                g.unlock();
-                finish(f, known->second.crc, f.size);
-                return;
-            }
-        }
         whole(f, true);
-        if (copied) {
-            x.crc = f.crc;
-            memcpy(x.head, f.head, 4);
-            memcpy(x.sha256, f.sha256, 32);
-            std::lock_guard<std::mutex> g(learning_);
-            plains_[key] = x;
-        }
         // Signed code is always stored, so compressed code is code the signer missed.
         const uint32_t magic = le32(f.head);
-        if (f.kind == File::REGULAR && f.method && (magic == 0xfeedfacf || magic == 0xfeedface)) throw Problem{"Not signed.", shown(f.path)};
+        if (f.kind == File::REGULAR && f.method && (magic == 0xfeedfacf || magic == 0xfeedface) && (f.size < 28 || loads(f.head))) throw Problem{"Not signed.", shown(f.path)};
     }
 
     std::string text(const File& f)
@@ -472,6 +359,88 @@ private:
     // ---- Code
 
     struct Blob { uint32_t type; const uint8_t* p; uint32_t length; };
+
+    // The page hashes one code directory lists for its slice.
+    struct Pages {
+        uint64_t at, limit;                  // the slice in the file, and how much of it is covered
+        const uint8_t* list;
+        uint8_t hashSize;
+        std::shared_ptr<Bytes> held;         // what `list` points into
+        std::string name;
+
+        void check(const uint8_t* p, size_t n, uint64_t from) const
+        {
+            for (size_t k = 0; k < n; k += 4096) {
+                const size_t length = std::min<size_t>(4096, n - k);
+                const uint64_t page = (from + k) / 4096;
+                uint8_t d[32];
+                if (hashSize == 20) { SHA_CTX c; SHA1_Init(&c); SHA1_Update(&c, p + k, length); SHA1_Final(d, &c); }
+                else { SHA256_CTX c; SHA256_Init(&c); SHA256_Update(&c, p + k, length); SHA256_Final(d, &c); }
+                if (memcmp(d, list + (size_t)page * hashSize, hashSize)) throw Problem{"Page " + std::to_string(page) + " doesn't match its hash.", name};
+            }
+        }
+    };
+
+    // One Mach-O read once from end to end, by however many threads are free: whoever reads a block checks its pages and
+    // its checksum, and the hash of the whole file takes the blocks in order.
+    struct Pass {
+        std::vector<Pages> pages;
+        bool hash = true;
+        std::atomic<uint64_t> next{0};
+        std::vector<uint32_t> crcs;
+        std::mutex lock;
+        std::condition_variable moved;
+        std::map<uint64_t, std::shared_ptr<Bytes>> waiting;
+        uint64_t hashed = 0, finished = 0;
+        bool busy = false;
+        SHA256_CTX whole;
+        Pass() { SHA256_Init(&whole); }
+    };
+
+    void block(File& f, Pass& p)
+    {
+        const uint64_t i = p.next.fetch_add(1), n = p.crcs.size(), from = i * kBlock;
+        if (p.hash) {
+            // The first block that isn't hashed yet never waits here, so the others don't wait for ever.
+            std::unique_lock<std::mutex> g(p.lock);
+            while (i >= p.hashed + kAhead) {
+                if (stop_ || (req_.cancel && req_.cancel->load())) throw Cancelled{};
+                p.moved.wait_for(g, std::chrono::milliseconds(20));
+            }
+        }
+        auto b = std::make_shared<Bytes>((size_t)std::min(kBlock, f.size - from));
+        read(f.data + from, b->data(), b->size());
+        p.crcs[(size_t)i] = (uint32_t)::crc32(0, b->data(), (uInt)b->size());
+        for (const Pages& x : p.pages) {
+            const uint64_t a = std::max(from, x.at), z = std::min(from + b->size(), x.at + x.limit);
+            if (a < z) x.check(b->data() + (a - from), (size_t)(z - a), a - x.at);
+        }
+        std::unique_lock<std::mutex> g(p.lock);
+        p.finished++;
+        if (p.hash) {
+            p.waiting[i] = std::move(b);
+            while (!p.busy && !p.waiting.empty() && p.waiting.begin()->first == p.hashed) {
+                auto x = std::move(p.waiting.begin()->second);
+                p.waiting.erase(p.waiting.begin());
+                p.busy = true;
+                g.unlock();
+                SHA256_Update(&p.whole, x->data(), x->size());
+                x = nullptr;
+                g.lock();
+                p.busy = false;
+                p.hashed++;
+                p.moved.notify_all();
+            }
+        }
+        // Whoever does the last of either ends it; someone still hashing comes by here afterwards.
+        if (p.finished < n || (p.hash && p.hashed < n)) return;
+        uint32_t crc = 0;
+        for (uint64_t k = 0; k < n; k++) crc = (uint32_t)crc32_combine(crc, p.crcs[(size_t)k], (z_off_t)std::min(kBlock, f.size - k * kBlock));
+        finish(f, crc, f.size);
+        if (!p.hash) return;
+        SHA256_Final(f.sha256, &p.whole);
+        f.hashed = true;
+    }
 
     // Plans the work for one Mach-O. False when the file only looks like one.
     bool mach(File& f, std::vector<std::function<void()>>& tasks)
@@ -488,37 +457,34 @@ private:
         read(f.data, h, 8);
         if (fat) {
             const uint32_t n = be32(h + 4);
+            bool any = false;
             if (!n || n > 32 || 8 + 20ull * n > f.size) return false;
             Bytes t(20 * n);
             read(f.data + 8, t.data(), t.size());
             for (uint32_t i = 0; i < n; i++) {
                 const uint64_t at = be32(&t[20 * i + 8]), len = be32(&t[20 * i + 12]);
                 if (at < 8 + 20ull * n || len < 28 || at + len > f.size) return false;
-                uint8_t m[4];
-                read(f.data + at, m, 4);
+                uint8_t m[16];
+                read(f.data + at, m, 16);
                 if (le32(m) != 0xfeedfacf && le32(m) != 0xfeedface) return false;
+                any |= loads(m);
                 slices.push_back({at, len});
             }
+            if (!any) return false;
         } else slices.push_back({0, f.size});
         f.code = true;
         if (!(f.mode & 0111)) throw Problem{"Code isn't marked as executable.", name};
-        const bool small = f.size <= 2 * kSplit;
-        if (req_.memory) f.parts = req_.parts(f.data, f.size);
-        uint64_t reached = 0;
-        for (auto& p : f.parts) { f.starts.push_back(reached); reached += p.length; }
-        if (reached != f.size) f.parts.clear();
+        auto pass = std::make_shared<Pass>();
         std::vector<std::function<void()>> parts;
-        for (size_t i = 0; i < slices.size(); i++) slice(f, slices[i].first, slices[i].second, i == 0, parts);
-        if (small) {
-            tasks.push_back([this, &f, parts] { code(f); for (auto& p : parts) p(); });
-        } else {
-            tasks.push_back([this, &f] { code(f); });
-            for (auto& p : parts) tasks.push_back(p);
-        }
+        for (size_t i = 0; i < slices.size(); i++) slice(f, slices[i].first, slices[i].second, i == 0, *pass, parts);
+        for (auto& p : parts) tasks.push_back(p);
+        pass->hash = &f != unsealed_;
+        pass->crcs.resize((size_t)((f.size + kBlock - 1) / kBlock));
+        for (size_t i = 0; i < pass->crcs.size(); i++) tasks.push_back([this, &f, pass] { block(f, *pass); });
         return true;
     }
 
-    void slice(File& f, uint64_t at, uint64_t length, bool first, std::vector<std::function<void()>>& parts)
+    void slice(File& f, uint64_t at, uint64_t length, bool first, Pass& pass, std::vector<std::function<void()>>& parts)
     {
         const std::string name = shown(f.path);
         uint8_t h[32];
@@ -579,7 +545,7 @@ private:
         if (!cms || cms->length <= 8) throw Problem{"No CMS signature.", name};
         for (const Blob& b : blobs) {
             if (b.type != 0 && (b.type < 0x1000 || b.type > 0x1004)) continue;
-            directory(f, at, signature, textLimit, held, b, blob, name, parts);
+            directory(f, at, signature, textLimit, held, b, blob, name, pass, parts);
         }
         const Blob cd = *primary, sig = *cms;
         parts.push_back([held, cd, sig, name] { signatureOf(cd, sig, name); });
@@ -590,7 +556,7 @@ private:
 
     template <class Find>
     void directory(File& f, uint64_t at, uint64_t signature, uint64_t textLimit, std::shared_ptr<Bytes> held, const Blob& b, const Find& blob,
-                   const std::string& name, std::vector<std::function<void()>>& parts)
+                   const std::string& name, Pass& pass, std::vector<std::function<void()>>& parts)
     {
         const uint8_t* cd = b.p;
         if (b.length < 88 || be32(cd) != 0xfade0c02) throw Problem{"The code directory is damaged.", name};
@@ -618,58 +584,17 @@ private:
         }
         f.infoSlots.push_back(slot(1));
         f.sealSlots.push_back(slot(3));
-        // Pages of unchanged code were hashed when an earlier IPA passed: those hashes are compared, the rest is read.
-        for (size_t i = 0; i < f.parts.size(); i++) {
-            const Part& p = f.parts[i];
-            const uint64_t start = f.starts[i];
-            if (!p.source || start < at || start + p.length > at + limit) continue;
-            const uint64_t from = (start - at + 4095) / 4096, to = (start - at + p.length) / 4096;
-            if (to < from + 8) continue;
-            const CheckMemory::PagesKey key{runKey(p), (uint32_t)((start - at) % 4096 * 256 + hashSize)};
-            std::string known;
-            {
-                std::lock_guard<std::mutex> g(req_.memory->lock);
-                auto r = req_.memory->pages.find(key);
-                if (r != req_.memory->pages.end()) known = r->second;
+        const Pages all{at, limit, cd + hashes, hashSize, held, name};
+        if (at % 4096 == 0) { pass.pages.push_back(all); return; }
+        // A slice whose pages straddle the blocks is read on its own.
+        parts.push_back([this, &f, all] {
+            Bytes b((size_t)std::min<uint64_t>(kStep, all.limit));
+            for (uint64_t o = 0; o < all.limit; o += b.size()) {
+                const size_t n = (size_t)std::min<uint64_t>(b.size(), all.limit - o);
+                read(f.data + all.at + o, b.data(), n);
+                all.check(b.data(), n, o);
             }
-            const char* have = (const char*)cd + hashes + (size_t)from * hashSize;
-            const size_t n = (size_t)(to - from) * hashSize;
-            if (known.size() == n) {
-                if (memcmp(known.data(), have, n)) throw Problem{"Unchanged code doesn't match its hashes.", name};
-                gaps(f, at, 0, from, limit, cd, hashes, hashSize, held, digest, name, parts);
-                // Two of them for real, in case the file isn't made of what it says.
-                for (uint64_t page : {from, to - 1}) gaps(f, at, page, page + 1, limit, cd, hashes, hashSize, held, digest, name, parts);
-                gaps(f, at, to, pages, limit, cd, hashes, hashSize, held, digest, name, parts);
-                return;
-            }
-            std::lock_guard<std::mutex> g(learning_);
-            pages_[key].assign(have, n);
-        }
-        gaps(f, at, 0, pages, limit, cd, hashes, hashSize, held, digest, name, parts);
-    }
-
-    // Plans reading and hashing the pages [first, last).
-    template <class Digest>
-    void gaps(File& f, uint64_t at, uint64_t first, uint64_t last, uint64_t limit, const uint8_t* cd, uint32_t hashes, uint8_t hashSize,
-              std::shared_ptr<Bytes> held, const Digest& digest, const std::string& name, std::vector<std::function<void()>>& parts)
-    {
-        const uint64_t end = std::min(limit, last * 4096);
-        for (uint64_t from = first * 4096; from < end; from += kSplit) {
-            const uint64_t to = std::min(end, from + kSplit);
-            parts.push_back([this, &f, at, from, to, cd, hashes, hashSize, held, digest, name] {
-                Bytes page((size_t)std::min<uint64_t>(kStep, to - from));
-                for (uint64_t o = from; o < to; o += kStep) {
-                    const size_t n = (size_t)std::min<uint64_t>(kStep, to - o);
-                    read(f.data + at + o, page.data(), n);
-                    for (size_t k = 0; k < n; k += 4096) {
-                        const std::string d = digest(page.data() + k, std::min<size_t>(4096, n - k));
-                        if (memcmp(d.data(), cd + hashes + (size_t)((o + k) / 4096) * hashSize, hashSize)) {
-                            throw Problem{"Page " + std::to_string((o + k) / 4096) + " doesn't match its hash.", name};
-                        }
-                    }
-                }
-            });
-        }
+        });
     }
 
     static void signatureOf(const Blob& cd, const Blob& sig, const std::string& name)

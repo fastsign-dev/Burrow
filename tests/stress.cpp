@@ -24,19 +24,23 @@ int main(int argc, char** argv)
     std::atomic<uint64_t> reads{0}, bad{0};
     try {
         for (int k = 5; std::chrono::steady_clock::now() < end; k = k + 1 < argc ? k + 1 : 5) {
-            auto source = Source::open(argv[k]);
-            if (rng() % 4) source->predictHeads = [&](const Entry& e) { return likelyHeads(e, id.get()); };
-            source->start();
+            Source::Predict predict;
+            if (rng() % 4) predict = [&](const Entry& e) { return likelyHeads(e, id.get()); };
+            auto source = Source::open(argv[k], predict);
+            if (rng() % 8 == 0) { abandoned++; continue; }
             for (uint64_t round = rng() % 5; round != ~0ull; round--) {
                 if (rng() % 3 == 0) std::this_thread::sleep_for(std::chrono::microseconds(rng() % 20000));
                 Request q;
                 q.identity = id;
+                for (const char* w : {"Watch", "WatchKit", "com.apple.WatchPlaceholder"}) q.edits.removed.insert(source->appPath() + "/" + w);
                 // An edited name now and then: some signatures can be reused, others can't.
                 const bool plain = rng() % 2;
+                const std::set<std::string> watch = q.edits.removed;
                 Signing s(*source, q);
                 if (!plain) {
                     Request again;
                     again.identity = id;
+                    again.edits.removed = watch;
                     again.edits.files[s.app + "/flash-stress.txt"] = std::string(rng() % 3000, 'x');
                     Signing t(*source, again);
                     Ipa i(t);

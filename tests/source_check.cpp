@@ -2,6 +2,7 @@
 //   source_check IPA...
 #include "../../FastSign/Sources/ZSign/flash/source.h"
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -39,21 +40,19 @@ int main(int argc, char** argv)
     for (int a = 1; a < argc; a++) {
         try {
             double t0 = now();
-            auto s = Source::open(argv[a]);
-            double t1 = now();
-            s->predictHeads = [](const Entry& e) {
+            auto s = Source::open(argv[a], [](const Entry& e) {
                 std::string h = e.mach->fatHead + e.mach->slices[0].head.substr(0, std::min<uint64_t>(e.mach->slices[0].head.size(), e.mach->slices[0].bodyEnd));
                 std::string g = h;
                 g[g.size() / 2] ^= 1;
                 return std::vector<std::string>{h, g};
-            };
-            s->start();
+            });
+            double t1 = now();
             s->waitAll();
             double t2 = now();
             size_t machs = 0, fats = 0, points = 0;
             for (auto& p : s->entries) {
                 Entry& e = *p;
-                if (e.type != Entry::FILE) continue;
+                if (e.type != Entry::FILE || e.watch) continue;
                 std::string d = plain(e);
                 const uint8_t* q = (const uint8_t*)d.data();
                 CHECK(d.size() == e.size, "size");
@@ -81,8 +80,10 @@ int main(int argc, char** argv)
                 }
                 if (e.mach->simple()) {
                     Slice& sl = e.mach->slices[0];
-                    CHECK(e.midstates.size() == 2, "midstates");
-                    for (int k = 0; k < 2; k++) {
+                    // None for the app's own executable, which no seal lists.
+                    const bool own = sl.info.filetype == 2 && std::count(e.path.begin(), e.path.end(), '/') == 2;
+                    CHECK(e.midstates.size() == (own ? 0 : 2), "midstates");
+                    for (size_t k = 0; k < e.midstates.size(); k++) {
                         std::string b = d.substr(0, (size_t)(sl.offset + sl.bodyEnd));
                         std::string head = e.midstates[k].head;
                         b.replace(0, head.size(), head);
@@ -90,10 +91,10 @@ int main(int argc, char** argv)
                         Digests m = e.midstates[k].digests;
                         m.finish(g1, g2);
                         SHA1((const uint8_t*)b.data(), b.size(), h1); SHA256((const uint8_t*)b.data(), b.size(), h2);
-                        CHECK(!memcmp(h1, g1, 20) && !memcmp(h2, g2, 32), "midstate %d", k);
+                        CHECK(!memcmp(h1, g1, 20) && !memcmp(h2, g2, 32), "midstate %zu", k);
                         if (machs % 8 == 1) {
                             s->digestFor(e, head).finish(g1, g2);
-                            CHECK(!memcmp(h1, g1, 20) && !memcmp(h2, g2, 32), "digestFor %d", k);
+                            CHECK(!memcmp(h1, g1, 20) && !memcmp(h2, g2, 32), "digestFor %zu", k);
                         }
                     }
                 }

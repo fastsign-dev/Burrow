@@ -91,7 +91,7 @@ public:
 
     // Blocks until the node's contents are known.
     void waitFor(const Node& n);
-    void readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n);
+    void readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n, bool ahead = true);
 
 private:
     void merge(std::vector<Node> more);

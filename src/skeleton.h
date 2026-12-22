@@ -23,6 +23,8 @@ private:
         uint64_t mark = 0;                                       // where the hole's mark is; 0: the file is whole
     };
     void write(const std::string& path, const Entry& e, Item& item);
+    // Where a link ends up, through other links. "" when nothing is there. Throws when it leaves the app.
+    std::string follow(const std::string& link) const;
     [[noreturn]] void failed(const std::string& path) const;
 
     Source& source_;

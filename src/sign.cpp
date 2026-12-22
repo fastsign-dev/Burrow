@@ -212,11 +212,13 @@ void Signing::collect()
     for (Entry* e : source_.folders) {
         keepParents(e->path);
         if (!removed(e->path) && !ed.files.count(e->path)) folders.insert(e->path);
+        if (e->watch && !removed(e->path)) throw Unsupported("is part of a Watch app that should go along", e->path);
     }
     // Nodes stay sorted by path throughout: these already are, and later ones are merged in.
     for (Entry* e : source_.sorted) {
         keepParents(e->path);
         if (removed(e->path) || ed.files.count(e->path)) continue;
+        if (e->watch) throw Unsupported("is part of a Watch app that should go along", e->path);
         Node n;
         n.path = &e->path;
         n.type = e->type;
@@ -850,7 +852,7 @@ void Signing::start()
         Entry* p = &e;
         tasks_++;
         source_.whenReady(e, this, [this, p, then] {
-            if (p->state.load() == Entry::FAILED) fail(Unsupported(p->error, p->path));
+            if (p->state.load() == Entry::FAILED) fail(Unsupported(p->error, p->path, p->damaged));
             else if (!cancel_) then();
             std::lock_guard<std::mutex> g(lock_);
             tasks_--;
@@ -1073,7 +1075,7 @@ void Signing::waitFor(const Node& n)
     if (error_) throw *error_;
 }
 
-void Signing::readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n)
+void Signing::readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n, bool ahead)
 {
     Entry& e = *nodes[m.node].entry;
     for (const Piece& p : m.pieces) {
@@ -1081,7 +1083,7 @@ void Signing::readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n)
         if (offset >= p.length) { offset -= p.length; continue; }
         const size_t k = (size_t)std::min<uint64_t>(n, p.length - offset);
         if (p.kind == Piece::ZERO) memset(to, 0, k);
-        else if (p.kind == Piece::SOURCE) source_.read(e, p.offset + offset, to, k);
+        else if (p.kind == Piece::SOURCE) source_.read(e, p.offset + offset, to, k, ahead);
         else memcpy(to, p.bytes.data() + offset, k);
         to += k;
         n -= k;

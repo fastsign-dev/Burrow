@@ -16,6 +16,7 @@ extern "C" {
 enum {
     FL_UNSUPPORTED = 100,    // leave this one to the classic path; reason and file say why
     FL_CHECK_FAILED = 101,   // the signed IPA didn't pass fl_check
+    FL_DAMAGED = 102,        // the IPA itself is broken: its contents don't match their checksums, or don't unpack
 };
 
 typedef struct fl_identity fl_identity;
@@ -36,7 +37,7 @@ void fl_close(fl_source *source);
 void fl_progress(const fl_source *source, uint64_t *done, uint64_t *total);
 /// What the app takes on disk once it is unpacked, in 4 KB blocks.
 uint64_t fl_unpacked(const fl_source *source);
-/// Blocks until everything is hashed. FL_UNSUPPORTED when the IPA is damaged.
+/// Blocks until everything is hashed. FL_DAMAGED when the IPA is.
 int fl_wait(fl_source *source, zs_error *err);
 /// Every path with a byte outside ASCII, each ended by a NUL. Free with zs_free.
 char *fl_odd_names(const fl_source *source, size_t *length);

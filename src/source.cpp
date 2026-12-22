@@ -122,7 +122,9 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
 Reader::Reader(const Entry& e, const Checkpoint* from) : e_(e)
 {
     if (e.method == 0) return;
-    buf_.resize(kWindow + kChunk + kSlack);
+    // A first small helping: most readers want the start of a file only.
+    room_ = from ? kChunk : 1024;
+    buf_.resize(kWindow + room_ + kSlack);
     if (from) {
         inf_.reset(new Inflate(from->decoder));
         at_ = from->out;
@@ -141,11 +143,13 @@ bool Reader::fill()
     size_t keep = std::min(kWindow, history_ + have_);
     memmove(buf_.data() + kWindow - keep, buf_.data() + kWindow + have_ - keep, keep);
     history_ = keep;
+    if (at_ && room_ < kChunk) {
+        room_ = kChunk;
+        buf_.resize(kWindow + room_ + kSlack);
+    }
     uint8_t* op = buf_.data() + kWindow;
-    // A first small helping: most readers want the start of a file only.
-    size_t want = at_ == 0 ? 16384 : kChunk;
-    auto s = inf_->run(op, buf_.data() + kWindow + want, buf_.data() + kWindow - history_);
-    if (s == Inflate::BAD) throw Unsupported("its compressed data is damaged", e_.path);
+    auto s = inf_->run(op, op + room_, op - history_);
+    if (s == Inflate::BAD) throw Unsupported("its compressed data is damaged", e_.path, true);
     done_ = s == Inflate::DONE;
     have_ = (size_t)(op - (buf_.data() + kWindow));
     used_ = 0;
@@ -218,6 +222,11 @@ void Source::sniff(Entry& e, std::atomic<uint64_t>* budget)
     if (le == 0xcafebabe) throw Unsupported("is a byte-swapped fat file", e.path);
     if (e.size > UINT32_MAX) throw Unsupported("is larger than 4 GB", e.path);
 
+    // Object files and code for another processor (a GPU's) have the same header, and no process loads them.
+    auto loadable = [](const std::string& head) {
+        const uint32_t family = le32((const uint8_t*)head.data() + 4) & 0xffffff, kind = le32((const uint8_t*)head.data() + 12);
+        return kind != 1 && (family == 7 || family == 12);
+    };
     std::unique_ptr<Mach> mach(new Mach);
     auto readSlice = [&](Reader& r, Slice& s, std::string start) {
         auto grow = [&](size_t n) {
@@ -256,7 +265,13 @@ void Source::sniff(Entry& e, std::atomic<uint64_t>* budget)
         if (thin) {
             mach->slices.resize(1);
             mach->slices[0].length = e.size;
-            readSlice(r, mach->slices[0], std::string((const char*)m, 4));
+            std::string start((const char*)m, 4);
+            if (e.size >= 28) {
+                start.resize(16);
+                r.read((uint8_t*)&start[4], 12);
+                if (!loadable(start)) return;
+            }
+            readSlice(r, mach->slices[0], std::move(start));
         } else {
             // A CA FE BA BE file whose header doesn't hold up (a Java class) is an ordinary resource.
             if (e.size < 8) return;
@@ -302,6 +317,7 @@ void Source::sniff(Entry& e, std::atomic<uint64_t>* budget)
                 }
                 readSlice(r, s, first);
             }
+            if (std::none_of(mach->slices.begin(), mach->slices.end(), [&](const Slice& s) { return loadable(s.head); })) return;
         }
     } catch (Unsupported& u) {
         u.file = e.path;
@@ -331,36 +347,46 @@ static bool validUTF8(const std::string& s)
 
 // ---- The archive --------------------------------------------------------------------------------------------------
 
-std::unique_ptr<Source> Source::open(const std::string& path)
+// What FastSign always leaves out (FlashSigner.watch). Their code is large, for processors no iPhone has.
+static bool inWatchApp(const std::string& path)
+{
+    const size_t app = path.find('/', 8);
+    if (app == std::string::npos) return false;
+    for (const char* f : {"Watch", "WatchKit", "com.apple.WatchPlaceholder"}) {
+        const size_t n = strlen(f);
+        if (!path.compare(app + 1, n, f) && (path.size() == app + 1 + n || path[app + 1 + n] == '/')) return true;
+    }
+    return false;
+}
+
+std::unique_ptr<Source> Source::open(const std::string& path, Predict predict)
 {
     std::unique_ptr<Source> s(new Source);
+    s->predict_ = std::move(predict);
     s->index(path);
+    for (auto& e : s->entries) {
+        e->watch = inWatchApp(e->path);
+        if (e->type != Entry::FILE || e->watch) e->state = Entry::READY;
+        else s->hashTotal += e->size;
+    }
     std::vector<std::unique_ptr<Unsupported>> bad(s->entries.size());
     std::atomic<uint64_t> budget{0};
     // In blocks: most entries take microseconds.
     const size_t block = 32, blocks = (s->entries.size() + block - 1) / block;
     s->pool.each(blocks, [&](size_t b) {
         for (size_t i = b * block; i < std::min(s->entries.size(), (b + 1) * block); i++) {
-            try { sniff(*s->entries[i], &budget); }
+            Entry& e = *s->entries[i];
+            if (e.state.load() == Entry::READY) continue;
+            try {
+                sniff(e, &budget);
+                s->hash(e);
+            }
             catch (const Unsupported& u) { bad[i].reset(new Unsupported(u)); }
             catch (const std::exception& x) { bad[i].reset(new Unsupported(x.what(), s->entries[i]->path)); }
         }
     });
     for (auto& b : bad) if (b) throw *b;
     return s;
-}
-
-bool Source::untouched() const
-{
-    struct stat st;
-    if (stat(path_.c_str(), &st)) return false;
-#ifdef __APPLE__
-    const auto &a = st.st_mtimespec, &b = opened_.st_mtimespec, &c = st.st_ctimespec, &d = opened_.st_ctimespec;
-#else
-    const auto &a = st.st_mtim, &b = opened_.st_mtim, &c = st.st_ctim, &d = opened_.st_ctim;
-#endif
-    return st.st_ino == opened_.st_ino && st.st_dev == opened_.st_dev && st.st_size == opened_.st_size && a.tv_sec == b.tv_sec &&
-           a.tv_nsec == b.tv_nsec && c.tv_sec == d.tv_sec && c.tv_nsec == d.tv_nsec;
 }
 
 void Source::index(const std::string& path)
@@ -370,8 +396,6 @@ void Source::index(const std::string& path)
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 22) { close(fd); throw Unsupported("the file isn't a readable zip archive"); }
     fileSize = (uint64_t)st.st_size;
-    path_ = path;
-    opened_ = st;
     void* m = mmap(nullptr, (size_t)fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (m == MAP_FAILED) throw Unsupported("couldn't map the archive");
@@ -497,7 +521,13 @@ void Source::index(const std::string& path)
                 // Written as a regular file by the classic pipeline too, but too odd to guess about.
                 throw Unsupported("has an unusual file type", name);
             }
-            if (!byPath.emplace(name, e.get()).second) throw Unsupported("is in the archive twice", name);
+            auto same = byPath.emplace(name, e.get());
+            if (!same.second) {
+                // The same file again is harmless. Two different ones aren't: which is right depends on who unpacks it.
+                const Entry& first = *same.first->second;
+                if (first.crc != e->crc || first.size != e->size || first.type != e->type) throw Unsupported("is in the archive twice", name);
+                continue;
+            }
         }
         e->mode = mode & 0777;
         entries.push_back(std::move(e));
@@ -576,6 +606,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     std::mutex lock;
     int live = 0;
     bool paused = false, produceDone = false, over = false;
+    std::atomic<bool> stopped{false};    // failed for a reason that isn't the file's
     std::string error;
 
     Job(Source& s, Entry& e) : s(s), e(e), priority(priorityOf(e)) {}
@@ -595,23 +626,23 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     static bool leftOut(const std::string& path)
     {
         const size_t app = path.find('/', 8);
-        if (app == std::string::npos) return false;
-        for (const char* f : {"Watch/", "WatchKit/", "com.apple.WatchPlaceholder/", "AppClips/"}) if (!path.compare(app + 1, strlen(f), f)) return true;
-        return false;
+        return app != std::string::npos && !path.compare(app + 1, 9, "AppClips/");
     }
 
     // Nothing may leave a pool thread. What can throw here is running out of memory.
     template <class F> void guarded(F f)
     {
         try { f(); }
-        catch (const std::exception& x) { fail(x.what()); }
+        catch (const std::exception& x) { stopped = true; fail(x.what()); }
     }
 
     void begin()
     {
         std::vector<std::string> heads;
         if (e.mach && e.mach->simple()) {
-            if (s.predictHeads) heads = s.predictHeads(e);
+            // No seal lists the app's own executable, so it needs no hash of its own.
+            const bool own = e.mach->slices[0].info.filetype == 2 && std::count(e.path.begin(), e.path.end(), '/') == 2;
+            if (s.predict_ && !own) heads = s.predict_(e);
         }
         {
             std::lock_guard<std::mutex> g(s.lock_);
@@ -752,7 +783,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     void step()
     {
         for (;;) {
-            if (s.cancel_) { fail("cancelled"); return; }
+            if (s.cancel_) { stopped = true; fail("cancelled"); return; }
             const bool last = e.size - produced <= kChunk;
             ChunkRef c = chunk();
             std::string bad = decode(*c, last);
@@ -835,6 +866,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     void end(std::string why)
     {
         if (why.empty() && crc != e.crc) why = "its contents don't match their checksum";
+        // Everything found here was in the file as it came, but for running out of memory or being told to stop.
+        e.damaged = !why.empty() && !stopped;
         if (why.empty() && e.mach) {
             try {
                 for (Slice& sl : e.mach->slices) if (sl.offset % kPage && sl.bodyLength()) oddSlice(sl);
@@ -897,15 +930,10 @@ int Source::forget(const void* owner)
     return n;
 }
 
-void Source::start()
+void Source::hash(Entry& e)
 {
-    size_t n = 0;
-    for (auto& e : entries) if (e->type == Entry::FILE) { n++; hashTotal += e->size; }
-    unfinished_ += n;
-    for (auto& e : entries) {
-        if (e->type != Entry::FILE) { e->state = Entry::READY; continue; }
-        Job::queue(*this, *e);
-    }
+    unfinished_++;
+    Job::queue(*this, e);
 }
 
 Entry& Source::add(const std::string& path, const std::string& bytes, uint32_t mode)
@@ -928,8 +956,7 @@ Entry& Source::add(const std::string& path, const std::string& bytes, uint32_t m
     e.dosDate = old == byPath.end() ? (2026 - 1980) << 9 | 1 << 5 | 1 : old->second->dosDate;
     sniff(e);
     extra_.push_back(std::move(entry));
-    unfinished_++;
-    Job::queue(*this, e);
+    hash(e);
     return e;
 }
 
@@ -962,7 +989,7 @@ void Source::wait(Entry& e)
         std::unique_lock<std::mutex> g(lock_);
         changed_.wait(g, [&] { return e.state.load() >= Entry::READY; });
     }
-    if (e.state.load() == Entry::FAILED) throw Unsupported(e.error, e.path);
+    if (e.state.load() == Entry::FAILED) throw Unsupported(e.error, e.path, e.damaged);
 }
 
 void Source::waitAll()
@@ -971,7 +998,7 @@ void Source::waitAll()
         std::unique_lock<std::mutex> g(lock_);
         changed_.wait(g, [&] { return unfinished_.load() == 0; });
     }
-    for (auto& e : entries) if (e->state.load() == Entry::FAILED) throw Unsupported(e->error, e->path);
+    for (auto& e : entries) if (e->state.load() == Entry::FAILED) throw Unsupported(e->error, e->path, e->damaged);
 }
 
 bool Source::demandHeads(Entry& e, std::vector<std::string> heads)
@@ -1056,7 +1083,7 @@ std::shared_ptr<Source::Segment> Source::segment(Entry& e, size_t i, bool ahead)
     return seg;
 }
 
-void Source::read(Entry& e, uint64_t offset, uint8_t* to, size_t n)
+void Source::read(Entry& e, uint64_t offset, uint8_t* to, size_t n, bool ahead)
 {
     if (offset > e.size || n > e.size - offset) throw Unsupported("a read past its end", e.path);
     if (e.method == 0) { memcpy(to, e.data + offset, n); return; }
@@ -1068,7 +1095,7 @@ void Source::read(Entry& e, uint64_t offset, uint8_t* to, size_t n)
             size_t mid = (lo + hi) / 2;
             if (e.checkpoints[mid]->out <= offset) i = lo = mid + 1; else hi = mid;
         }
-        for (size_t k = 1; k <= 3 && i + k <= e.checkpoints.size(); k++) segment(e, i + k, true);
+        if (ahead) for (size_t k = 1; k <= 3 && i + k <= e.checkpoints.size(); k++) segment(e, i + k, true);
         auto seg = segment(e, i, false);
         if (seg->failed) throw Unsupported("its compressed data is damaged", e.path);
         const uint64_t from = i ? e.checkpoints[i - 1]->out : 0;
@@ -1086,7 +1113,7 @@ std::string Source::contents(Entry& e)
     if (e.size > 256 << 20) throw Unsupported("is too large to read whole", e.path);
     std::string s((size_t)e.size, 0);
     if (e.size) Reader(e).read((uint8_t*)&s[0], s.size());
-    if (crc32(0, (const uint8_t*)s.data(), s.size()) != e.crc) throw Unsupported("its contents don't match their checksum", e.path);
+    if (crc32(0, (const uint8_t*)s.data(), s.size()) != e.crc) throw Unsupported("its contents don't match their checksum", e.path, true);
     return s;
 }
 

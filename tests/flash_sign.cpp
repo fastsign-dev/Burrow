@@ -44,10 +44,8 @@ int main(int argc, char** argv)
         auto id = Identity::load(argv[3], argv[5], argv[4]);
         if (!id) { puts("identity: couldn't load"); return 2; }
         double t1 = now();
-        auto source = Source::open(argv[1]);
+        auto source = Source::open(argv[1], [&](const Entry& e) { return likelyHeads(e, id.get()); });
         double t2 = now();
-        source->predictHeads = [&](const Entry& e) { return likelyHeads(e, id.get()); };
-        source->start();
         if (warm) source->waitAll();
         double t3 = now();
         printf("identity %.1f ms, open %.1f ms%s", t1 - t0, t2 - t1, warm ? "" : "\n");
@@ -60,6 +58,7 @@ int main(int argc, char** argv)
             q.keepOldSignatures = slack;
             std::string app;
             for (auto& e : source->entries) if (app.empty() && e->path.size() > 12) { size_t s = e->path.find('/', 8); std::string p = e->path.substr(0, s); if (p.size() > 12 && !p.compare(p.size() - 4, 4, ".app")) app = p; }
+            for (const char* w : {"Watch", "WatchKit", "com.apple.WatchPlaceholder"}) q.edits.removed.insert(app + "/" + w);
             for (auto& p : remove) q.edits.removed.insert(app + "/" + p);
             if (again) id->refreshAfter(600); else id->refresh();
             Signing s(*source, q);
