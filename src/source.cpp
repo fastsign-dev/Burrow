@@ -365,6 +365,8 @@ static bool inWatchApp(const std::string& path)
     return false;
 }
 
+Source::Source() : buffers_(kWindow + kChunk + 1 + kSlack) {}
+
 std::unique_ptr<Source> Source::open(const std::string& path, Predict predict)
 {
     std::unique_ptr<Source> s(new Source);
@@ -581,11 +583,12 @@ Source::~Source()
 struct Source::Job : std::enable_shared_from_this<Job> {
     struct Chunk {
         std::shared_ptr<Job> job;
-        std::vector<uint8_t> memory;
+        Buffers::Ref memory;
         const uint8_t* p = nullptr;
         size_t n = 0;
         uint64_t offset = 0;
-        ~Chunk() { job->released(); }
+        // The last chunk's release can end the job, and with it the source.
+        ~Chunk() { if (memory) job->s.buffers_.put(std::move(memory)); job->released(); }
     };
     typedef std::shared_ptr<Chunk> ChunkRef;
 
@@ -606,6 +609,9 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     std::vector<uint8_t> carry;     // up to 32 KB of history, then bytes decoded past the last chunk
     size_t carryHistory = 0;
     uint32_t crc = 0;
+    struct Edge { uint64_t at; Slice* slice; bool end; uint32_t crc; };
+    std::vector<Edge> edges;        // where the unchanged code of each slice starts and ends, in file order
+    size_t passed = 0;              // edges `crc` has reached
     Digests whole;
     std::vector<std::unique_ptr<Strand>> strands;
 
@@ -617,7 +623,15 @@ struct Source::Job : std::enable_shared_from_this<Job> {
 
     Job(Source& s, Entry& e) : s(s), e(e), priority(priorityOf(e)) {}
 
-    static uint64_t priorityOf(const Entry& e) { return leftOut(e.path) ? 0 : (e.mach ? 1ull << 48 : 0) + e.size; }
+    // Planning waits for what the app and its extensions were allowed to do, which sits at the end of their executables.
+    // Those are often the smallest code there is, so by size alone they would come after everything that isn't waited for.
+    static uint64_t priorityOf(const Entry& e)
+    {
+        if (leftOut(e.path)) return 0;
+        if (!e.mach) return e.size;
+        const bool program = std::any_of(e.mach->slices.begin(), e.mach->slices.end(), [](const Slice& s) { return s.info.filetype == 2; });
+        return (program ? 3ull << 48 : 1ull << 48) + e.size;
+    }
     // Made only when its turn comes: a decoder is 14 KB, and big apps have 20,000 files.
     static void queue(Source& s, Entry& e)
     {
@@ -653,6 +667,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         {
             std::lock_guard<std::mutex> g(s.lock_);
             e.state = Entry::RUNNING;
+            e.began = std::chrono::steady_clock::now();
             auto it = s.demanded_.find(&e);
             if (it != s.demanded_.end()) heads = it->second;
         }
@@ -663,6 +678,14 @@ struct Source::Job : std::enable_shared_from_this<Job> {
             e.midstates.push_back(std::move(m));
         }
         if (e.method == 8) inflate.init(e.data, (size_t)e.packed);
+        if (e.mach) {
+            for (Slice& sl : e.mach->slices) {
+                if (!sl.bodyLength()) continue;
+                edges.push_back({sl.offset + sl.head.size(), &sl, false, 0});
+                edges.push_back({sl.offset + sl.bodyEnd, &sl, true, 0});
+            }
+            std::stable_sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return a.at < b.at; });
+        }
         if (e.size <= kChunk) { small(); return; }
         if (e.mach) {
             const Slice& sl = e.mach->slices[0];
@@ -703,9 +726,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
             p = buffer.data();
         }
         const size_t n = (size_t)e.size;
-        crc = crc32(0, p, n);
+        checksum(p, 0, n);
         if (e.mach) {
-            bodyCrcs(p, 0, n);
             code(p, 0, n);
             if (e.mach->simple()) {
                 const Slice& sl = e.mach->slices[0];
@@ -746,11 +768,29 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         SHA256(page, length, &sl.pages[sl.pages.size() - 32]);
     }
 
-    void bodyCrcs(const uint8_t* p, uint64_t at, size_t n)
+    // The checksum of the whole file, noted on the way at every edge.
+    void checksum(const uint8_t* p, uint64_t at, size_t n)
     {
-        for (Slice& sl : e.mach->slices) {
-            uint64_t a = std::max(at, sl.offset + sl.head.size()), b = std::min(at + n, sl.offset + sl.bodyEnd);
-            if (a < b) sl.bodyCrc = crc32(sl.bodyCrc, p + (a - at), (size_t)(b - a));
+        const uint64_t end = at + n;
+        for (; passed < edges.size() && edges[passed].at <= end; passed++) {
+            const size_t k = (size_t)(edges[passed].at - at);
+            crc = crc32(crc, p, k);
+            p += k;
+            at += k;
+            edges[passed].crc = crc;
+        }
+        crc = crc32(crc, p, (size_t)(end - at));
+    }
+
+    // With the checksum of A and of A followed by B, that of B: moving A's behind B's length and taking it out again.
+    void bodyCrcs()
+    {
+        for (size_t i = 0; i < edges.size(); i++) {
+            if (edges[i].end) continue;
+            Slice& sl = *edges[i].slice;
+            size_t j = i + 1;
+            while (edges[j].slice != &sl) j++;
+            sl.bodyCrc = edges[j].crc ^ crc32Join(edges[i].crc, 0, sl.bodyLength());
         }
     }
 
@@ -768,8 +808,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     std::string decode(Chunk& c, bool last)
     {
         if (e.method == 0) { c.p = e.data + c.offset; return ""; }
-        c.memory.resize(kWindow + kChunk + 1 + kSlack);
-        uint8_t* out = c.memory.data() + kWindow;
+        c.memory = s.buffers_.get();
+        uint8_t* out = c.memory.get() + kWindow;
         if (!carry.empty()) memcpy(out - carryHistory, carry.data(), carry.size());
         uint8_t* op = out + (carry.size() - carryHistory);
         uint8_t* limit = out + c.n;
@@ -794,9 +834,8 @@ struct Source::Job : std::enable_shared_from_this<Job> {
             ChunkRef c = chunk();
             std::string bad = decode(*c, last);
             if (!bad.empty()) { fail(bad); return; }
-            crc = crc32(crc, c->p, c->n);
+            checksum(c->p, c->offset, c->n);
             if (e.mach) {
-                bodyCrcs(c->p, c->offset, c->n);
                 auto self = shared_from_this();
                 s.pool.add(priority, [self, c] { self->code(c->p, c->offset, c->n); });
             }
@@ -875,6 +914,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         // Everything found here was in the file as it came, but for running out of memory or being told to stop.
         e.damaged = !why.empty() && !stopped;
         if (why.empty() && e.mach) {
+            bodyCrcs();
             try {
                 for (Slice& sl : e.mach->slices) if (sl.offset % kPage && sl.bodyLength()) oddSlice(sl);
             } catch (const Unsupported& u) { why = u.reason; }
@@ -909,8 +949,13 @@ void Source::finished(Entry& e, int state, std::string error)
     for (Waiter& w : calls) w.call();
     // Notified under the lock: the destructor may run as soon as it sees the count reach zero.
     std::lock_guard<std::mutex> g(lock_);
-    if (!e.owned) hashedAfter = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - opened).count();
-    unfinished_--;
+    if (!e.owned && !cancel_) {
+        const auto now = std::chrono::steady_clock::now();
+        hashedAfter = std::chrono::duration_cast<std::chrono::microseconds>(now - opened).count();
+        const int64_t took = std::chrono::duration_cast<std::chrono::microseconds>(now - e.began).count();
+        if (took > longest_.microseconds) longest_ = {took, e.size};
+    }
+    if (!--unfinished_) buffers_.clear();
     changed_.notify_all();
 }
 
@@ -1020,6 +1065,7 @@ Digests Source::digestFor(Entry& e, const std::string& head)
 {
     wait(e);
     const Slice& sl = e.mach->slices[0];
+    readAgain += sl.bodyLength();
     Digests d;
     d.add(head.data(), head.size());
     std::vector<uint8_t> buffer((size_t)std::min<uint64_t>(1 << 20, sl.bodyLength()));
@@ -1081,7 +1127,7 @@ std::shared_ptr<Source::Segment> Source::segment(Entry& e, size_t i, bool ahead)
             { std::lock_guard<std::mutex> g(segmentLock_); mine = !seg->claimed && !cancel_; if (mine) seg->claimed = true; }
             if (mine) decode(*p, i, *seg);
             std::lock_guard<std::mutex> g(lock_);
-            unfinished_--;
+            if (!--unfinished_) buffers_.clear();
             changed_.notify_all();
         });
         return seg;

@@ -4,6 +4,7 @@
 #include "ipa.h"
 #include "skeleton.h"
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <new>
 #include <set>
@@ -31,6 +32,7 @@ struct fl_signed {
     struct Bundle { std::string path, identifier, executable; };
     std::vector<Bundle> bundles;
     std::atomic<bool> cancel{false};
+    double changes = 0, layout = 0, start = 0;   // ms
 };
 
 namespace {
@@ -107,6 +109,15 @@ extern "C" void fl_progress(const fl_source* source, uint64_t* done, uint64_t* t
 
 extern "C" double fl_hash_seconds(const fl_source* source) { return (double)source->source->hashedAfter.load() / 1e6; }
 
+extern "C" double fl_longest_file(const fl_source* source, uint64_t* size)
+{
+    const auto longest = source->source->longestFile();
+    *size = longest.size;
+    return (double)longest.microseconds / 1e6;
+}
+
+extern "C" uint64_t fl_read_again(const fl_source* source) { return source->source->readAgain.load(); }
+
 extern "C" uint64_t fl_unpacked(const fl_source* source)
 {
     uint64_t n = 0;
@@ -159,6 +170,12 @@ extern "C" void fl_tree_free(fl_tree* tree) { delete tree; }
 extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_request* r, fl_signed** out, zs_error* err)
 {
     return guarded(err, [&] {
+        auto last = std::chrono::steady_clock::now();
+        auto lap = [&last] {
+            const auto now = std::chrono::steady_clock::now(), from = last;
+            last = now;
+            return std::chrono::duration<double, std::milli>(now - from).count();
+        };
         std::unique_ptr<fl_signed> a(new fl_signed);
         a->source = tree->source;
         const std::string app = a->source->appPath();
@@ -192,13 +209,16 @@ extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_requ
         a->entitlements = q.entitlements;
         a->profile = q.identity->asset.m_strProvData;
         q.identity->refreshAfter(r->reuse_seconds);
+        a->changes = lap();
         a->signing.reset(new Signing(*a->source, std::move(q)));
         a->ipa.reset(new Ipa(*a->signing));
+        a->layout = lap();
         for (auto& b : a->signing->bundles) {
             const Node& exe = a->signing->nodes[(size_t)a->signing->machs[(size_t)b->exe]->node];
             a->bundles.push_back({relative(b->path, app), b->identifier, relative(*exe.path, app)});
         }
         a->signing->start();
+        a->start = lap();
         *out = a.release();
         return (int)ZS_OK;
     });
@@ -207,6 +227,13 @@ extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_requ
 extern "C" void fl_signed_free(fl_signed* app) { delete app; }
 
 extern "C" uint64_t fl_size(const fl_signed* app) { return app->ipa->size(); }
+
+extern "C" void fl_plan_times(const fl_signed* app, double* changes, double* layout, double* start)
+{
+    *changes = app->changes;
+    *layout = app->layout;
+    *start = app->start;
+}
 
 extern "C" int fl_sealed(const fl_signed* app) { return (int)app->signing->bundles[0]->sealed; }
 

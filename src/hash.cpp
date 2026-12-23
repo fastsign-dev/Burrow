@@ -160,6 +160,10 @@ static void pages3(const uint8_t* p, uint8_t* out)
                 w[l][i] = block < kPage / 64 ? vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + kPage * l + block * 64 + 16 * i))) : vld1q_u32(last + 4 * i);
             }
         }
+        // Unrolled, `w` is only ever indexed by constants and stays in registers.
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#endif
         for (int r = 0; r < 16; r++) {
             const uint32x4_t k = vld1q_u32(K + 4 * r);
             for (int l = 0; l < N; l++) {

@@ -37,6 +37,11 @@ void fl_close(fl_source *source);
 void fl_progress(const fl_source *source, uint64_t *done, uint64_t *total);
 /// Seconds from opening to the last file hashed so far.
 double fl_hash_seconds(const fl_source *source);
+/// The file that took longest from its first byte to its last hash, which hashing can't be quicker than: how long, and
+/// how big it is.
+double fl_longest_file(const fl_source *source, uint64_t *size);
+/// Bytes of code that had to be read a second time, because they are signed behind a header nobody had expected.
+uint64_t fl_read_again(const fl_source *source);
 /// What the app takes on disk once it is unpacked, in 4 KB blocks.
 uint64_t fl_unpacked(const fl_source *source);
 /// Blocks until everything is hashed. FL_DAMAGED when the IPA is.
@@ -69,6 +74,8 @@ int fl_sign(fl_tree *tree, const fl_identity *identity, const fl_request *reques
 /// Stops whatever is still running and waits for it. Nothing may be reading or checking any more.
 void fl_signed_free(fl_signed *app);
 uint64_t fl_size(const fl_signed *app);
+/// Where fl_sign's time went, in ms: reading the tree back, laying out the signed app, starting to sign.
+void fl_plan_times(const fl_signed *app, double *changes, double *layout, double *start);
 /// How many files the app's own seal lists. That is every file in it once, except its main executable and the few iOS
 /// leaves out; the seals of what is nested list some of them again.
 int fl_sealed(const fl_signed *app);
