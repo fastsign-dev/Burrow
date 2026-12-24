@@ -62,7 +62,7 @@ std::string resized(std::string head, const MachHead& h, uint64_t length, uint64
     const uint32_t oldSize = le32((const uint8_t*)head.data() + vmsize), offset = le32(c + fileoff);
     if (wide && (le32((const uint8_t*)head.data() + vmsize + 4) || le32(c + fileoff + 4))) throw Unsupported("its __LINKEDIT segment is larger than 4 GB");
     if (offset > newLength) throw Unsupported("its __LINKEDIT segment lies outside the file");
-    put32(head, vmsize, (uint32_t)pageUp(oldSize + (newLength - length)));
+    put32(head, vmsize, (uint32_t)pageUp(std::max(oldSize + (newLength - length), newLength - offset)));
     put32(head, filesize, (uint32_t)(newLength - offset));
     if (wide) { put32(head, vmsize + 4, 0); put32(head, filesize + 4, 0); }
     size_t command = h.signatureCommand;
