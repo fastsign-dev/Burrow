@@ -527,7 +527,6 @@ void Signing::planMach(MachOutput& m)
             for (size_t k = 0; k < plist.size() && info.infoOffset + k < head.size(); k++) plist[k] = head[(size_t)info.infoOffset + k];
         }
         if (!i) embedded = plist;
-        if (info.encrypted) throw Unsupported("Encrypted (App Store) binary.");
         m.heads.push_back(std::move(head));
         m.infos.push_back(info);
     }

@@ -507,8 +507,6 @@ private:
                 found = true;
                 signature = le32(&c[p + 8]);
                 signatureLength = le32(&c[p + 12]);
-            } else if ((cmd == 0x21 || cmd == 0x2c) && n >= 20) {
-                if (le32(&c[p + 16])) throw Problem{"Encrypted (App Store) binary.", name};
             } else if ((cmd == 0x19 && n >= 72) || (cmd == 0x1 && n >= 56)) {
                 const bool w = cmd == 0x19;
                 const uint64_t off = w ? le64(&c[p + 40]) : le32(&c[p + 32]), size = w ? le64(&c[p + 48]) : le32(&c[p + 36]);

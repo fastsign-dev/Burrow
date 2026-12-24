@@ -25,7 +25,7 @@ struct Unsupported {
 
 // What signing needs from one Mach-O header (little-endian, 32 or 64 bit).
 struct MachHead {
-    bool is64 = false, hasSignature = false, hasInfoPlist = false, encrypted = false;
+    bool is64 = false, hasSignature = false, hasInfoPlist = false;
     uint32_t cputype = 0, cpusubtype = 0, filetype = 0, ncmds = 0, sizeofcmds = 0;
     uint64_t codeLength = 0;      // bytes the CodeDirectory covers
     uint64_t signatureEnd = 0;    // LC_CODE_SIGNATURE's dataoff + datasize

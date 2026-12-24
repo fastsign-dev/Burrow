@@ -96,7 +96,6 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
             else if (!strncmp("__LINKEDIT", (const char*)c + 8, 16)) h.linkeditCommand = (uint32_t)at;
         } else if (cmd == 0x21 || cmd == 0x2c) {
             if (size < 20) throw Unsupported("an encryption load command is damaged");
-            if (le32(c + 16)) h.encrypted = true;
         } else if (cmd == 0x1d) {
             if (size < 16 || le32(c + 8) > sliceLength) throw Unsupported("the code signature load command points outside the file");
             if (h.hasSignature) throw Unsupported("has two code signature load commands");
