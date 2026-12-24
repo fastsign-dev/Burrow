@@ -165,6 +165,14 @@ extern "C" int fl_tree_fill(fl_tree* tree, const char* path, zs_error* err)
     return guarded(err, [&] { tree->skeleton->fill(path); return (int)ZS_OK; });
 }
 
+extern "C" int fl_tree_mentions(fl_tree* tree, const char* path, const char* const* names, int count, int* found, zs_error* err)
+{
+    return guarded(err, [&] {
+        *found = tree->skeleton->mentions(path, std::vector<std::string>(names, names + count));
+        return (int)ZS_OK;
+    });
+}
+
 extern "C" void fl_tree_free(fl_tree* tree) { delete tree; }
 
 extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_request* r, fl_signed** out, zs_error* err)

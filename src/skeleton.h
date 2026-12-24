@@ -14,6 +14,8 @@ public:
     // Puts the old signature into one Mach-O, by path inside `folder`: its entitlements are read from there. Waits for
     // the file to be hashed. Does nothing for a path that isn't one.
     void fill(const std::string& path);
+    // Whether the original file has one of these names in it. False for anything that isn't one of the IPA's files.
+    bool mentions(const std::string& path, const std::vector<std::string>& names) const;
     // What differs from the original now. Throws Unsupported for a change that can't be made to a zip.
     Edits edits() const;
 

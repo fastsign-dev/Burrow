@@ -55,6 +55,9 @@ int fl_tree_make(fl_source *source, const char *folder, fl_tree **out, zs_error 
 /// Puts a Mach-O's old signature (its entitlements) into the stand-in. `path` is relative to `folder`. Waits until
 /// the file is hashed. Anything that isn't one of its Mach-Os is ignored.
 int fl_tree_fill(fl_tree *tree, const char *path, zs_error *err);
+/// Whether the IPA's own file at `path` (relative to `folder`) has any of `names` in it: the stand-in has a hole where
+/// most of a Mach-O is. Not found when the file isn't one of the IPA's.
+int fl_tree_mentions(fl_tree *tree, const char *path, const char *const *names, int count, int *found, zs_error *err);
 void fl_tree_free(fl_tree *tree);
 
 typedef struct fl_request {

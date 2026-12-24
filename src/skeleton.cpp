@@ -230,6 +230,29 @@ void Skeleton::fill(const std::string& path)
     for (const Slice& s : e.mach->slices) if (!put(f.fd, s.tail.data(), s.tail.size(), s.offset + s.bodyEnd)) failed(path);
 }
 
+bool Skeleton::mentions(const std::string& path, const std::vector<std::string>& names) const
+{
+    auto it = items_.find(path);
+    if (it == items_.end() || !it->second.entry) return false;
+    const Entry& e = *it->second.entry;
+    size_t longest = 1;
+    for (auto& n : names) longest = std::max(longest, n.size());
+    // What each piece starts with is the end of the one before it, so a name across the two is found as well.
+    std::string piece(Reader::kChunk + longest, 0);
+    size_t kept = 0;
+    Reader reader(e);
+    for (uint64_t at = 0; at < e.size;) {
+        const size_t n = (size_t)std::min<uint64_t>(Reader::kChunk, e.size - at);
+        reader.read((uint8_t*)&piece[kept], n);
+        at += n;
+        const size_t have = kept + n;
+        for (auto& name : names) if (!name.empty() && memmem(piece.data(), have, name.data(), name.size())) return true;
+        kept = std::min(have, longest - 1);
+        memmove(&piece[0], piece.data() + have - kept, kept);
+    }
+    return false;
+}
+
 Edits Skeleton::edits() const
 {
     Edits out;
