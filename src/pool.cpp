@@ -1,5 +1,5 @@
 #include "pool.h"
-#include "../upstream/common/common.h"
+#include "../ZSign/upstream/common/common.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -8,7 +8,7 @@
 #include <pthread/qos.h>
 #endif
 
-namespace flash {
+namespace burrow {
 
 Pool::Pool(unsigned threads)
 {
@@ -76,4 +76,4 @@ void Pool::each(size_t n, const std::function<void(size_t)>& f, uint64_t priorit
     s->finished.wait(g, [&] { return s->done == s->n; });
 }
 
-} // namespace flash
+} // namespace burrow

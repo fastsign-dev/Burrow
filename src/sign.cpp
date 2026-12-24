@@ -1,13 +1,13 @@
 #include "sign.h"
-#include "../upstream/common/common.h"
-#include "../upstream/common/json.h"
-#include "../upstream/common/mach-o.h"
-#include "../upstream/signing.h"
+#include "../ZSign/upstream/common/common.h"
+#include "../ZSign/upstream/common/json.h"
+#include "../ZSign/upstream/common/mach-o.h"
+#include "../ZSign/upstream/signing.h"
 #include <algorithm>
 #include <cstring>
 #include <sys/stat.h>
 
-namespace flash {
+namespace burrow {
 
 namespace {
 
@@ -1101,4 +1101,4 @@ void Signing::readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n, bo
     if (n) throw Unsupported("a read past its end", e.path);
 }
 
-} // namespace flash
+} // namespace burrow

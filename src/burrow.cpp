@@ -1,5 +1,5 @@
-#include "../include/flash_api.h"
-#include "../upstream/common/common.h"
+#include "include/burrow.h"
+#include "../ZSign/upstream/common/common.h"
 #include "check.h"
 #include "ipa.h"
 #include "skeleton.h"
@@ -11,19 +11,19 @@
 #include <openssl/crypto.h>
 #include <openssl/provider.h>
 
-using namespace flash;
+using namespace burrow;
 
-struct fl_identity { std::shared_ptr<Identity> identity; };
+struct bw_identity { std::shared_ptr<Identity> identity; };
 
-struct fl_source { std::shared_ptr<Source> source; };
+struct bw_source { std::shared_ptr<Source> source; };
 
-struct fl_tree {
+struct bw_tree {
     std::shared_ptr<Source> source;
     std::unique_ptr<Skeleton> skeleton;
     std::string app;                         // Payload/X.app
 };
 
-struct fl_signed {
+struct bw_signed {
     std::shared_ptr<Source> source;
     std::unique_ptr<Signing> signing;
     std::unique_ptr<Ipa> ipa;
@@ -52,9 +52,9 @@ int guarded(zs_error* err, F f)
     if (err) memset(err, 0, sizeof(*err));
     ZLog::Quiet quiet;
     try { return f(); }
-    catch (const Unsupported& u) { explain(err, u.reason, u.file); return u.damaged ? FL_DAMAGED : FL_UNSUPPORTED; }
-    catch (const std::bad_alloc&) { explain(err, "out of memory"); return FL_UNSUPPORTED; }
-    catch (const std::exception& e) { explain(err, e.what()); return FL_UNSUPPORTED; }
+    catch (const Unsupported& u) { explain(err, u.reason, u.file); return u.damaged ? BW_DAMAGED : BW_UNSUPPORTED; }
+    catch (const std::bad_alloc&) { explain(err, "out of memory"); return BW_UNSUPPORTED; }
+    catch (const std::exception& e) { explain(err, e.what()); return BW_UNSUPPORTED; }
 }
 
 std::string relative(const std::string& path, const std::string& app) { return path == app ? "/" : path.substr(app.size() + 1); }
@@ -74,7 +74,7 @@ bool plain(const std::string& p)
 
 } // namespace
 
-extern "C" int fl_identity_load(const char* p12, const char* password, const char* profile, fl_identity** out, zs_error* err)
+extern "C" int bw_identity_load(const char* p12, const char* password, const char* profile, bw_identity** out, zs_error* err)
 {
     return guarded(err, [&] {
         static std::once_flag once;
@@ -83,54 +83,54 @@ extern "C" int fl_identity_load(const char* p12, const char* password, const cha
         auto id = Identity::load(p12, profile, word);
         OPENSSL_cleanse(&word[0], word.size());
         if (!id) { explain(err, "Couldn't load the certificate and profile."); return (int)ZS_ERR_IDENTITY; }
-        *out = new fl_identity{id};
+        *out = new bw_identity{id};
         return (int)ZS_OK;
     });
 }
 
-extern "C" void fl_identity_free(fl_identity* identity) { delete identity; }
+extern "C" void bw_identity_free(bw_identity* identity) { delete identity; }
 
-extern "C" int fl_open(const char* path, const fl_identity* identity, fl_source** out, zs_error* err)
+extern "C" int bw_open(const char* path, const bw_identity* identity, bw_source** out, zs_error* err)
 {
     return guarded(err, [&] {
         std::shared_ptr<Identity> id = identity ? identity->identity : nullptr;
-        *out = new fl_source{Source::open(path, [id](const Entry& e) { return likelyHeads(e, id.get()); })};
+        *out = new bw_source{Source::open(path, [id](const Entry& e) { return likelyHeads(e, id.get()); })};
         return (int)ZS_OK;
     });
 }
 
-extern "C" void fl_close(fl_source* source) { delete source; }
+extern "C" void bw_close(bw_source* source) { delete source; }
 
-extern "C" void fl_progress(const fl_source* source, uint64_t* done, uint64_t* total)
+extern "C" void bw_progress(const bw_source* source, uint64_t* done, uint64_t* total)
 {
     *done = source->source->hashedBytes.load();
     *total = source->source->hashTotal;
 }
 
-extern "C" double fl_hash_seconds(const fl_source* source) { return (double)source->source->hashedAfter.load() / 1e6; }
+extern "C" double bw_hash_seconds(const bw_source* source) { return (double)source->source->hashedAfter.load() / 1e6; }
 
-extern "C" double fl_longest_file(const fl_source* source, uint64_t* size)
+extern "C" double bw_longest_file(const bw_source* source, uint64_t* size)
 {
     const auto longest = source->source->longestFile();
     *size = longest.size;
     return (double)longest.microseconds / 1e6;
 }
 
-extern "C" uint64_t fl_read_again(const fl_source* source) { return source->source->readAgain.load(); }
+extern "C" uint64_t bw_read_again(const bw_source* source) { return source->source->readAgain.load(); }
 
-extern "C" uint64_t fl_unpacked(const fl_source* source)
+extern "C" uint64_t bw_unpacked(const bw_source* source)
 {
     uint64_t n = 0;
     for (auto& e : source->source->entries) n += e->type == Entry::FILE ? (e->size + 4095) / 4096 * 4096 : 4096;
     return n;
 }
 
-extern "C" int fl_wait(fl_source* source, zs_error* err)
+extern "C" int bw_wait(bw_source* source, zs_error* err)
 {
     return guarded(err, [&] { source->source->waitAll(); return (int)ZS_OK; });
 }
 
-extern "C" char* fl_odd_names(const fl_source* source, size_t* length)
+extern "C" char* bw_odd_names(const bw_source* source, size_t* length)
 {
     std::string all;
     std::set<std::string> seen;
@@ -149,10 +149,10 @@ extern "C" char* fl_odd_names(const fl_source* source, size_t* length)
     return c;
 }
 
-extern "C" int fl_tree_make(fl_source* source, const char* folder, fl_tree** out, zs_error* err)
+extern "C" int bw_tree_make(bw_source* source, const char* folder, bw_tree** out, zs_error* err)
 {
     return guarded(err, [&] {
-        std::unique_ptr<fl_tree> t(new fl_tree);
+        std::unique_ptr<bw_tree> t(new bw_tree);
         t->source = source->source;
         t->skeleton.reset(new Skeleton(*t->source, folder));
         *out = t.release();
@@ -160,12 +160,12 @@ extern "C" int fl_tree_make(fl_source* source, const char* folder, fl_tree** out
     });
 }
 
-extern "C" int fl_tree_fill(fl_tree* tree, const char* path, zs_error* err)
+extern "C" int bw_tree_fill(bw_tree* tree, const char* path, zs_error* err)
 {
     return guarded(err, [&] { tree->skeleton->fill(path); return (int)ZS_OK; });
 }
 
-extern "C" int fl_tree_mentions(fl_tree* tree, const char* path, const char* const* names, int count, int* found, zs_error* err)
+extern "C" int bw_tree_mentions(bw_tree* tree, const char* path, const char* const* names, int count, int* found, zs_error* err)
 {
     return guarded(err, [&] {
         *found = tree->skeleton->mentions(path, std::vector<std::string>(names, names + count));
@@ -173,9 +173,9 @@ extern "C" int fl_tree_mentions(fl_tree* tree, const char* path, const char* con
     });
 }
 
-extern "C" void fl_tree_free(fl_tree* tree) { delete tree; }
+extern "C" void bw_tree_free(bw_tree* tree) { delete tree; }
 
-extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_request* r, fl_signed** out, zs_error* err)
+extern "C" int bw_sign(bw_tree* tree, const bw_identity* identity, const bw_request* r, bw_signed** out, zs_error* err)
 {
     return guarded(err, [&] {
         auto last = std::chrono::steady_clock::now();
@@ -184,7 +184,7 @@ extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_requ
             last = now;
             return std::chrono::duration<double, std::milli>(now - from).count();
         };
-        std::unique_ptr<fl_signed> a(new fl_signed);
+        std::unique_ptr<bw_signed> a(new bw_signed);
         a->source = tree->source;
         const std::string app = a->source->appPath();
         Request q;
@@ -232,32 +232,32 @@ extern "C" int fl_sign(fl_tree* tree, const fl_identity* identity, const fl_requ
     });
 }
 
-extern "C" void fl_signed_free(fl_signed* app) { delete app; }
+extern "C" void bw_signed_free(bw_signed* app) { delete app; }
 
-extern "C" uint64_t fl_size(const fl_signed* app) { return app->ipa->size(); }
+extern "C" uint64_t bw_size(const bw_signed* app) { return app->ipa->size(); }
 
-extern "C" void fl_plan_times(const fl_signed* app, double* changes, double* layout, double* start)
+extern "C" void bw_plan_times(const bw_signed* app, double* changes, double* layout, double* start)
 {
     *changes = app->changes;
     *layout = app->layout;
     *start = app->start;
 }
 
-extern "C" int fl_sealed(const fl_signed* app) { return (int)app->signing->bundles[0]->sealed; }
+extern "C" int bw_sealed(const bw_signed* app) { return (int)app->signing->bundles[0]->sealed; }
 
-extern "C" uint64_t fl_last_part(const fl_signed* app) { return app->ipa->lastPart(); }
+extern "C" uint64_t bw_last_part(const bw_signed* app) { return app->ipa->lastPart(); }
 
-extern "C" int fl_read(fl_signed* app, uint64_t offset, void* to, size_t count, zs_error* err)
+extern "C" int bw_read(bw_signed* app, uint64_t offset, void* to, size_t count, zs_error* err)
 {
     return guarded(err, [&] { app->ipa->read(offset, (uint8_t*)to, count); return (int)ZS_OK; });
 }
 
-extern "C" int fl_finish(fl_signed* app, zs_error* err)
+extern "C" int bw_finish(bw_signed* app, zs_error* err)
 {
     return guarded(err, [&] { app->signing->wait(); return (int)ZS_OK; });
 }
 
-extern "C" int fl_write(fl_signed* app, const char* path, zs_error* err)
+extern "C" int bw_write(bw_signed* app, const char* path, zs_error* err)
 {
     return guarded(err, [&] {
         if (app->ipa->write(path)) return (int)ZS_OK;
@@ -267,7 +267,7 @@ extern "C" int fl_write(fl_signed* app, const char* path, zs_error* err)
     });
 }
 
-extern "C" int fl_check(fl_signed* app, int* machs, int* sealed, int* bundles, zs_error* err)
+extern "C" int bw_check(bw_signed* app, int* machs, int* sealed, int* bundles, zs_error* err)
 {
     return guarded(err, [&] {
         app->signing->wait();
@@ -283,27 +283,27 @@ extern "C" int fl_check(fl_signed* app, int* machs, int* sealed, int* bundles, z
         if (bundles) *bundles = (int)r.bundles;
         if (r.ok) return (int)ZS_OK;
         explain(err, r.reason, r.file);
-        return (int)FL_CHECK_FAILED;
+        return (int)BW_CHECK_FAILED;
     });
 }
 
-extern "C" void fl_cancel(fl_signed* app)
+extern "C" void bw_cancel(bw_signed* app)
 {
     app->cancel = true;
     app->signing->cancel();
 }
 
-extern "C" const char* fl_seal(const fl_signed* app, int bundle, size_t* length)
+extern "C" const char* bw_seal(const bw_signed* app, int bundle, size_t* length)
 {
     const std::string& s = app->signing->bundles[(size_t)bundle]->seal;
     *length = s.size();
     return s.data();
 }
 
-extern "C" int fl_bundle_count(const fl_signed* app) { return (int)app->bundles.size(); }
+extern "C" int bw_bundle_count(const bw_signed* app) { return (int)app->bundles.size(); }
 
-extern "C" fl_bundle fl_bundle_at(const fl_signed* app, int i)
+extern "C" bw_bundle bw_bundle_at(const bw_signed* app, int i)
 {
-    const fl_signed::Bundle& b = app->bundles[(size_t)i];
+    const bw_signed::Bundle& b = app->bundles[(size_t)i];
     return {b.path.c_str(), b.identifier.c_str(), b.executable.c_str()};
 }

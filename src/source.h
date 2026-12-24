@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace flash {
+namespace burrow {
 
 // Thrown for anything this engine leaves to the classic pipeline: input it doesn't take, or input that is damaged.
 struct Unsupported {
@@ -247,4 +247,4 @@ private:
     void decode(Entry& e, size_t i, Segment& s);
 };
 
-} // namespace flash
+} // namespace burrow

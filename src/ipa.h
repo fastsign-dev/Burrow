@@ -3,7 +3,7 @@
 #pragma once
 #include "sign.h"
 
-namespace flash {
+namespace burrow {
 
 class Ipa {
 public:
@@ -36,4 +36,4 @@ private:
     std::once_flag built_;
 };
 
-} // namespace flash
+} // namespace burrow

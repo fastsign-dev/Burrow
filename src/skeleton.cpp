@@ -1,6 +1,6 @@
 #include "skeleton.h"
-#include "../upstream/common/common.h"
-#include "../upstream/common/json.h"
+#include "../ZSign/upstream/common/common.h"
+#include "../ZSign/upstream/common/json.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace flash {
+namespace burrow {
 
 namespace {
 
@@ -342,4 +342,4 @@ Edits Skeleton::edits() const
     return out;
 }
 
-} // namespace flash
+} // namespace burrow

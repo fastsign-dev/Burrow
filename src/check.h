@@ -8,7 +8,7 @@
 #include <map>
 #include <string>
 
-namespace flash {
+namespace burrow {
 
 struct CheckRequest {
     std::function<void(uint64_t, uint8_t*, size_t)> read;        // fills the whole range or throws
@@ -27,4 +27,4 @@ struct CheckResult {
 
 CheckResult checkIpa(const CheckRequest& request);
 
-} // namespace flash
+} // namespace burrow

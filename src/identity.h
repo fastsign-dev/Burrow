@@ -1,12 +1,12 @@
 // The certificate, key and profile, ready to sign many files quickly.
 #pragma once
-#include "../upstream/openssl.h"
+#include "../ZSign/upstream/openssl.h"
 #include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace flash {
+namespace burrow {
 
 class Identity {
 public:
@@ -46,4 +46,4 @@ private:
     std::shared_ptr<void> key_;                        // EVP_PKEY
 };
 
-} // namespace flash
+} // namespace burrow

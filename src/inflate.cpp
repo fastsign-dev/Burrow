@@ -1,7 +1,7 @@
 #include "inflate.h"
 #include <cstring>
 
-namespace flash {
+namespace burrow {
 
 namespace {
 
@@ -297,26 +297,26 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
         const uint8_t* const inFast = end_ - base_ >= 24 ? end_ - 24 : base_;
         bool failed = false, ended = false;
         if (overrun_ == 0) {
-#define FLASH_REFILL() do { buf |= load64(in) << bits; in += (63 - bits) >> 3; bits |= 56; } while (0)
-#define FLASH_DROP(e) do { buf >>= (uint8_t)(e); bits -= (uint8_t)(e); } while (0)
+#define BURROW_REFILL() do { buf |= load64(in) << bits; in += (63 - bits) >> 3; bits |= 56; } while (0)
+#define BURROW_DROP(e) do { buf >>= (uint8_t)(e); bits -= (uint8_t)(e); } while (0)
             // The next entry is looked up before the current match is copied, so the two overlap in the CPU.
             if (in < inFast && op < limit) {
-                FLASH_REFILL();
+                BURROW_REFILL();
                 uint32_t e = lit[buf & litMask];
                 for (;;) {
                     if (e & kLit) {
-                        FLASH_DROP(e);
+                        BURROW_DROP(e);
                         *op++ = (uint8_t)(e >> 16);
                         e = lit[buf & litMask];
                         if (e & kLit) {
-                            FLASH_DROP(e);
+                            BURROW_DROP(e);
                             *op++ = (uint8_t)(e >> 16);
                             e = lit[buf & litMask];
                             if (e & kLit) {
-                                FLASH_DROP(e);
+                                BURROW_DROP(e);
                                 *op++ = (uint8_t)(e >> 16);
                                 if (in >= inFast || op >= limit) break;
-                                FLASH_REFILL();
+                                BURROW_REFILL();
                                 e = lit[buf & litMask];
                                 continue;
                             }
@@ -324,42 +324,42 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
                     }
                     if (e & kSpecial) {
                         if (e & kSub) {
-                            FLASH_DROP(e);
+                            BURROW_DROP(e);
                             e = lit[(e >> 16) + (buf & (((uint32_t)1 << (e >> 8 & 0xf)) - 1))];
                             if (e & kLit) {
-                                FLASH_DROP(e);
+                                BURROW_DROP(e);
                                 *op++ = (uint8_t)(e >> 16);
                                 if (in >= inFast || op >= limit) break;
-                                FLASH_REFILL();
+                                BURROW_REFILL();
                                 e = lit[buf & litMask];
                                 continue;
                             }
                         }
                         if (e & kSpecial) {
-                            if (e & kEnd) { FLASH_DROP(e); ended = true; }
+                            if (e & kEnd) { BURROW_DROP(e); ended = true; }
                             else failed = true;
                             break;
                         }
                     }
                     size_t len = (e >> 16) + ((buf & (((uint64_t)1 << (uint8_t)e) - 1)) >> (e >> 8 & 0xf));
-                    FLASH_DROP(e);
-                    FLASH_REFILL();
+                    BURROW_DROP(e);
+                    BURROW_REFILL();
                     e = dist[buf & distMask];
                     if (e & kSpecial) {
                         if (!(e & kSub)) { failed = true; break; }
-                        FLASH_DROP(e);
+                        BURROW_DROP(e);
                         e = dist[(e >> 16) + (buf & (((uint32_t)1 << (e >> 8 & 0xf)) - 1))];
                         if (e & kSpecial) { failed = true; break; }
                     }
                     size_t off = (e >> 16) + ((buf & (((uint64_t)1 << (uint8_t)e) - 1)) >> (e >> 8 & 0xf));
-                    FLASH_DROP(e);
+                    BURROW_DROP(e);
                     if (off > (size_t)(op - first)) { failed = true; break; }
                     const uint8_t* src = op - off;
                     uint8_t* d = op;
                     op += len;
                     const bool more = in < inFast && op < limit;
                     if (more) {
-                        FLASH_REFILL();
+                        BURROW_REFILL();
                         e = lit[buf & litMask];
                     }
                     if (off >= 8) {
@@ -383,8 +383,8 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
                     if (!more) break;
                 }
             }
-#undef FLASH_DROP
-#undef FLASH_REFILL
+#undef BURROW_DROP
+#undef BURROW_REFILL
         }
         in_ = in;
         buf_ = buf;
@@ -433,4 +433,4 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
     }
 }
 
-} // namespace flash
+} // namespace burrow

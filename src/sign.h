@@ -5,7 +5,7 @@
 #include "source.h"
 #include <set>
 
-namespace flash {
+namespace burrow {
 
 // What happens to the app before it is signed. Paths are full archive paths (Payload/X.app/...).
 struct Edits {
@@ -131,4 +131,4 @@ private:
 // The final headers a thin Mach-O can end up with, for hashing ahead of the plan.
 std::vector<std::string> likelyHeads(const Entry& e, const Identity* identity);
 
-} // namespace flash
+} // namespace burrow

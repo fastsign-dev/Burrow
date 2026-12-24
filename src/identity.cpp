@@ -1,8 +1,8 @@
 #include "identity.h"
-#include "../upstream/common/common.h"
-#include "../upstream/common/json.h"
-#include "../upstream/common/mach-o.h"
-#include "../upstream/signing.h"
+#include "../ZSign/upstream/common/common.h"
+#include "../ZSign/upstream/common/json.h"
+#include "../ZSign/upstream/common/mach-o.h"
+#include "../ZSign/upstream/signing.h"
 #include <cstring>
 #include <ctime>
 #include <openssl/evp.h>
@@ -10,7 +10,7 @@
 #include <openssl/rsa.h>
 #include <openssl/sha.h>
 
-namespace flash {
+namespace burrow {
 
 static std::string sha256(const std::string& s)
 {
@@ -170,4 +170,4 @@ std::string Identity::cms(const std::string& cd) const
     return classic(cd);
 }
 
-} // namespace flash
+} // namespace burrow

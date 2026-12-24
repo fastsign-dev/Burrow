@@ -1,6 +1,6 @@
 #include "check.h"
-#include "../upstream/common/common.h"
-#include "../upstream/common/json.h"
+#include "../ZSign/upstream/common/common.h"
+#include "../ZSign/upstream/common/json.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -23,7 +23,7 @@
 #include <pthread/qos.h>
 #endif
 
-namespace flash {
+namespace burrow {
 
 namespace {
 
@@ -757,4 +757,4 @@ CheckResult checkIpa(const CheckRequest& request)
     return out;
 }
 
-} // namespace flash
+} // namespace burrow

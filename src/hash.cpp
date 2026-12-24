@@ -11,7 +11,7 @@
 #include <arm_neon.h>
 #endif
 
-namespace flash {
+namespace burrow {
 
 static const uint8_t kZeros[65536] = {0};
 
@@ -140,7 +140,7 @@ static bool hasShaNi()
 #endif
 
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
-#define FLASH_ARM_SHA2 1
+#define BURROW_ARM_SHA2 1
 
 // Three pages at once through the SHA-256 instructions. Each has a latency of several cycles and starts every
 // cycle, so one stream leaves the unit mostly idle; three independent ones fill the gaps.
@@ -189,7 +189,7 @@ void sha256Pages(const uint8_t* p, size_t n, uint8_t* out)
     static const bool wide = __builtin_cpu_supports("avx2") && !hasShaNi();
     if (wide) for (; n >= 8; n -= 8, p += 8 * kPage, out += 8 * 32) pages8(p, out);
 #endif
-#if defined(FLASH_ARM_SHA2)
+#if defined(BURROW_ARM_SHA2)
     for (; n >= 3; n -= 3, p += 3 * kPage, out += 3 * 32) pages3(p, out);
 #endif
     for (; n; n--, p += kPage, out += 32) SHA256(p, kPage, out);
@@ -197,7 +197,7 @@ void sha256Pages(const uint8_t* p, size_t n, uint8_t* out)
 
 // Every iPhone that runs iOS 17 has the CRC instructions; the compiler is told to aim lower.
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRC32) || defined(__APPLE__))
-#define FLASH_ARM_CRC 1
+#define BURROW_ARM_CRC 1
 #ifndef __ARM_FEATURE_CRC32
 __attribute__((target("crc")))
 #endif
@@ -218,7 +218,7 @@ static uint32_t armCrc(uint32_t crc, const uint8_t* p, size_t n)
 
 uint32_t crc32(uint32_t crc, const uint8_t* p, size_t n)
 {
-#if defined(FLASH_ARM_CRC)
+#if defined(BURROW_ARM_CRC)
     return armCrc(crc, p, n);
 #else
 #if defined(__x86_64__)
@@ -254,4 +254,4 @@ void Digests::addZeros(uint64_t n)
     while (n) { size_t k = (size_t)std::min<uint64_t>(n, sizeof kZeros); add(kZeros, k); n -= k; }
 }
 
-} // namespace flash
+} // namespace burrow

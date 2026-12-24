@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <openssl/sha.h>
 
-namespace flash {
+namespace burrow {
 
 uint32_t crc32(uint32_t crc, const uint8_t* p, size_t n);
 // CRC of A followed by B, from the CRC of each and B's length.
@@ -26,4 +26,4 @@ struct Digests {
     void finish(uint8_t sha1[20], uint8_t sha256[32]) { SHA1_Final(sha1, &s1); SHA256_Final(sha256, &s256); }
 };
 
-} // namespace flash
+} // namespace burrow

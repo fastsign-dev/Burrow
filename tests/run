@@ -1,0 +1,9 @@
+#!/bin/sh
+# Burrow's hashing against OpenSSL, and its unpacker against zlib: random data, whole and damaged. It needs a libcrypto
+# for this machine, built first when it's missing.
+set -e
+cd "$(dirname "$0")/../.."
+[ -f .ios-cache/openssl-host/out/lib/libcrypto.a ] || bin/ios 'scripts/build-openssl.sh --host' >/dev/null
+make -s -j4 -C tools/burrow-linux checks
+build/burrow/hash_check
+build/burrow/inflate_check fuzz=20000

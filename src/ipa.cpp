@@ -5,7 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-namespace flash {
+namespace burrow {
 
 namespace {
 void le16(std::string& s, uint32_t v) { s += (char)v; s += (char)(v >> 8); }
@@ -233,4 +233,4 @@ bool Ipa::write(const std::string& path)
     return e == 0;
 }
 
-} // namespace flash
+} // namespace burrow

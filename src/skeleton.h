@@ -4,7 +4,7 @@
 #pragma once
 #include "sign.h"
 
-namespace flash {
+namespace burrow {
 
 class Skeleton {
 public:
@@ -36,4 +36,4 @@ private:
     std::set<std::string> plain_;                                // every folder of the app, written or not
 };
 
-} // namespace flash
+} // namespace burrow

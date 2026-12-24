@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace flash {
+namespace burrow {
 
 class Inflate {
 public:
@@ -55,4 +55,4 @@ private:
     uint32_t dist_[kDistSize];
 };
 
-} // namespace flash
+} // namespace burrow

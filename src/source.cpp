@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace flash {
+namespace burrow {
 
 namespace {
 
@@ -352,7 +352,7 @@ static bool validUTF8(const std::string& s)
 
 // ---- The archive --------------------------------------------------------------------------------------------------
 
-// What FastSign always leaves out (FlashSigner.watch). Their code is large, for processors no iPhone has.
+// What FastSign always leaves out (BurrowSigner.watch). Their code is large, for processors no iPhone has.
 static bool inWatchApp(const std::string& path)
 {
     const size_t app = path.find('/', 8);
@@ -1169,4 +1169,4 @@ std::string Source::contents(Entry& e)
     return s;
 }
 
-} // namespace flash
+} // namespace burrow

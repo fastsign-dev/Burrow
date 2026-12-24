@@ -8,7 +8,7 @@
 #include <thread>
 #include <vector>
 
-namespace flash {
+namespace burrow {
 
 class Pool {
 public:
@@ -36,4 +36,4 @@ private:
     bool stop_ = false;
 };
 
-} // namespace flash
+} // namespace burrow
