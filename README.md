@@ -15,12 +15,12 @@ That means you can also start sending the app to iOS *while it's still being sig
 
 These are from my iPhone, with the whole app signed:
 
-| | |
+| App | Signed in |
 |---|---|
 | Pokémon GO | 0.3s |
 | MyFitnessPal | 0.4s |
-| Duolingo, 6,142 files | 0.5s |
-| Some 1.27 GB game | 1.1s |
+| Duolingo (6,142 files) | 0.5s |
+| A huge game (1.27 GB) | 1.1s |
 
 The long version is in [how it works](docs/how-it-works.md).
 
