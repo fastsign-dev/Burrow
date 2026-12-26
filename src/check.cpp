@@ -1,6 +1,5 @@
 #include "check.h"
-#include "../ZSign/upstream/common/common.h"
-#include "../ZSign/upstream/common/json.h"
+#include "plist.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -54,11 +53,11 @@ struct File {
     uint8_t sha256[32];
     bool hashed = false;
     std::string entitlements;    // of its first slice, as signed
-    // Slots 1 and 3 of every code directory: Info.plist and CodeResources.
+    // The hashes it has for Info.plist and CodeResources.
     std::vector<std::string> infoSlots, sealSlots;
 };
 
-// Whether iOS could load a file that starts with a Mach-O header as code. It can't load an object file, or code for a GPU.
+// Object files and GPU code start with a Mach-O header too, but iOS can't load those.
 bool loads(const uint8_t* h)
 {
     const uint32_t cpu = le32(h + 4), kind = le32(h + 12);
@@ -67,8 +66,8 @@ bool loads(const uint8_t* h)
 }
 
 constexpr size_t kStep = 1 << 20;
-constexpr uint64_t kBlock = 2 << 20;          // of a large Mach-O; the server unpacks code in stretches of the same size
-constexpr uint64_t kAhead = 12;               // blocks that may wait for the ones before them
+constexpr uint64_t kBlock = 2 << 20;          // same size as the chunks that get unpacked
+constexpr uint64_t kAhead = 12;               // how many blocks can be waiting for their turn
 
 class Checker {
 public:
@@ -83,7 +82,7 @@ public:
         parallel(tasks);
         tasks.clear();
         bundles();
-        // A file whose hash wasn't at hand and that a seal lists. Nothing seals the app's own executable.
+        // In a seal, but not hashed yet.
         for (auto& f : files_) if (f.kind == File::REGULAR && !f.hashed && &f != bundles_[own_].binary) tasks.push_back([this, &f] { whole(f, true); });
         parallel(tasks);
         tasks.clear();
@@ -106,9 +105,9 @@ private:
     std::string app_;
     std::vector<Bundle> bundles_;
     size_t own_ = 0;                 // the app itself in bundles_
-    const File* unsealed_ = nullptr; // the app's own executable, which no seal lists, so it needs no hash of its own
+    const File* unsealed_ = nullptr; // the app's own executable. No seal lists it, so it isn't hashed
     std::atomic<size_t> sealed_{0};
-    std::atomic<bool> stop_{false};  // something was wrong: whoever waits for a block gives up
+    std::atomic<bool> stop_{false};  // something's wrong, everyone stop
 
     void read(uint64_t at, void* to, size_t n)
     {
@@ -124,7 +123,6 @@ private:
         std::mutex lock;
         std::exception_ptr bad;
         auto work = [&] {
-            ZLog::Quiet quiet;
 #if defined(__APPLE__)
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
@@ -146,7 +144,7 @@ private:
         if (bad) std::rethrow_exception(bad);
     }
 
-    // ---- The zip
+    // The zip
 
     void directory()
     {
@@ -168,7 +166,7 @@ private:
         for (uint64_t at = 0; at < size; at += kStep) read(start + at, d.data() + at, (size_t)std::min<uint64_t>(kStep, size - at));
         std::vector<std::pair<uint64_t, std::string>> headers;   // expected local headers
         size_t at = 0;
-        uint64_t expect = 0;                                     // where the next entry must start: nothing hides in gaps
+        uint64_t expect = 0;                                     // where the next one has to start. No gaps to hide things in
         files_.reserve((size_t)count);
         for (uint64_t i = 0; i < count; i++) {
             if (at + 46 > size || le32(&d[at]) != 0x02014b50) throw Problem{"The zip directory is damaged.", ""};
@@ -253,16 +251,16 @@ private:
         }
     }
 
-    // ---- Files
+    // Files
 
-    // A guess from the app's Info.plist. A wrong one costs a second read: every file a seal lists is hashed by the end.
+    // Only a guess. If it's wrong the file is read twice, no harm done.
     void findOwn()
     {
         auto it = byPath_.find(app_ + "/Info.plist");
         if (it == byPath_.end() || it->second->kind != File::REGULAR || it->second->size > 16 << 20) return;
-        jvalue v;
-        v.read_plist(text(*it->second));
-        it = byPath_.find(app_ + "/" + v["CFBundleExecutable"].as_cstr());
+        Plist info;
+        Plist::parse(text(*it->second), info);
+        it = byPath_.find(app_ + "/" + info["CFBundleExecutable"].string());
         if (it != byPath_.end()) unsealed_ = it->second;
     }
 
@@ -285,7 +283,6 @@ private:
         if (crc != f.crc) throw Problem{"A file's checksum is wrong.", shown(f.path)};
     }
 
-    // Every byte of a file, in order.
     void stream(const File& f, const std::function<void(const uint8_t*, size_t)>& to)
     {
         Bytes in((size_t)std::min<uint64_t>(kStep, std::max<uint64_t>(f.packed, 1)));
@@ -343,7 +340,7 @@ private:
     void plain(File& f)
     {
         whole(f, true);
-        // Signed code is always stored, so compressed code is code the signer missed.
+        // Signed code is never compressed, so this one was missed.
         const uint32_t magic = le32(f.head);
         if (f.kind == File::REGULAR && f.method && (magic == 0xfeedfacf || magic == 0xfeedface) && (f.size < 28 || loads(f.head))) throw Problem{"Not signed.", shown(f.path)};
     }
@@ -356,13 +353,13 @@ private:
         return s;
     }
 
-    // ---- Code
+    // Code
 
     struct Blob { uint32_t type; const uint8_t* p; uint32_t length; };
 
-    // The page hashes one code directory lists for its slice.
+    // The page hashes in one code directory.
     struct Pages {
-        uint64_t at, limit;                  // the slice in the file, and how much of it is covered
+        uint64_t at, limit;                  // where the slice is, and how much is covered
         const uint8_t* list;
         uint8_t hashSize;
         std::shared_ptr<Bytes> held;         // what `list` points into
@@ -381,8 +378,8 @@ private:
         }
     };
 
-    // One Mach-O read once from end to end, by however many threads are free: whoever reads a block checks its pages and
-    // its checksum, and the hash of the whole file takes the blocks in order.
+    // Reads a Mach-O once, on every free thread. Each checks the pages of its own block. The hash of the whole file needs
+    // the blocks in order, so that part takes turns.
     struct Pass {
         std::vector<Pages> pages;
         bool hash = true;
@@ -401,7 +398,7 @@ private:
     {
         const uint64_t i = p.next.fetch_add(1), n = p.crcs.size(), from = i * kBlock;
         if (p.hash) {
-            // The first block that isn't hashed yet never waits here, so the others don't wait for ever.
+            // The next block in line never waits here, so this can't get stuck.
             std::unique_lock<std::mutex> g(p.lock);
             while (i >= p.hashed + kAhead) {
                 if (stop_ || (req_.cancel && req_.cancel->load())) throw Cancelled{};
@@ -432,7 +429,7 @@ private:
                 p.moved.notify_all();
             }
         }
-        // Whoever does the last of either ends it; someone still hashing comes by here afterwards.
+        // If someone's still hashing, they'll get here after us and finish it.
         if (p.finished < n || (p.hash && p.hashed < n)) return;
         uint32_t crc = 0;
         for (uint64_t k = 0; k < n; k++) crc = (uint32_t)crc32_combine(crc, p.crcs[(size_t)k], (z_off_t)std::min(kBlock, f.size - k * kBlock));
@@ -442,7 +439,7 @@ private:
         f.hashed = true;
     }
 
-    // Plans the work for one Mach-O. False when the file only looks like one.
+    // False if it only looks like a Mach-O.
     bool mach(File& f, std::vector<std::function<void()>>& tasks)
     {
         const std::string name = shown(f.path);
@@ -584,7 +581,7 @@ private:
         f.sealSlots.push_back(slot(3));
         const Pages all{at, limit, cd + hashes, hashSize, held, name};
         if (at % 4096 == 0) { pass.pages.push_back(all); return; }
-        // A slice whose pages straddle the blocks is read on its own.
+        // Its pages cross blocks, so read it separately.
         parts.push_back([this, &f, all] {
             Bytes b((size_t)std::min<uint64_t>(kStep, all.limit));
             for (uint64_t o = 0; o < all.limit; o += b.size()) {
@@ -611,11 +608,11 @@ private:
         if (!ok) throw Problem{"The CMS signature doesn't match the code directory.", name};
     }
 
-    // ---- Bundles
+    // Bundles
 
     File* find(const std::string& path) { auto it = byPath_.find(path); return it == byPath_.end() ? nullptr : it->second; }
 
-    // The bundle's executable, followed through links that stay inside the bundle.
+    // Follows links, as long as they stay in the bundle.
     File* executable(const std::string& bundle, const std::string& exe)
     {
         std::vector<std::string> todo, done;
@@ -667,9 +664,9 @@ private:
             std::string plist;
             if (info && info->kind == File::REGULAR) {
                 plist = text(*info);
-                jvalue v;
-                v.read_plist(plist);
-                b.exe = v["CFBundleExecutable"].as_cstr();
+                Plist p;
+                Plist::parse(plist, p);
+                b.exe = p["CFBundleExecutable"].string();
             }
             b.binary = executable(f.path, b.exe);
             const bool must = ext == "app" || ext == "appex" || ext == "xpc";
@@ -707,15 +704,14 @@ private:
     {
         const std::string prefix = b.path + "/", own = b.path + "/_CodeSignature/CodeResources";
         const std::string plist = text(*find(own));
-        jvalue v;
-        if (!v.read_plist(plist) || !v["files2"].is_object()) throw Problem{"The seal can't be read.", b.rel};
-        const jvalue& entries = v["files2"];
-        std::vector<std::string> keys;
-        entries.get_keys(keys);
-        std::set<std::string> left(keys.begin(), keys.end());
-        if (left.size() != keys.size()) throw Problem{"The seal lists a file twice.", b.rel};
-        // iOS never counts these at the top of a bundle, so sealed ones read as deleted and it refuses the app.
-        for (const std::string& rel : keys) {
+        Plist v;
+        if (!Plist::parse(plist, v) || v["files2"].kind != Plist::DICT) throw Problem{"The seal can't be read.", b.rel};
+        const Plist& listed = v["files2"];
+        std::map<std::string, const Plist*> left;
+        for (size_t i = 0; i < listed.keys.size(); i++) left[listed.keys[i]] = &listed.values[i];
+        if (left.size() != listed.keys.size()) throw Problem{"The seal lists a file twice.", b.rel};
+        // iOS skips these when it counts files. If the seal lists one, it thinks it was deleted and won't install the app.
+        for (const std::string& rel : listed.keys) {
             const std::string top = rel.substr(0, rel.find('/'));
             if (top == "CodeResources" || top == "_CodeSignature" || top == "_MASReceipt") throw Problem{"A signature file is sealed as part of the app.", b.rel + ": " + rel};
         }
@@ -724,18 +720,20 @@ private:
             if (f.kind == File::FOLDER || !startsWith(f.path, prefix) || f.path == own) continue;
             const std::string rel = f.path.substr(prefix.size());
             if (omitted(rel) || &f == b.binary) continue;
-            if (!left.erase(rel)) throw Problem{"A file isn't covered by the seal.", shown(f.path)};
-            const jvalue& e = entries[rel.c_str()];
+            auto found = left.find(rel);
+            if (found == left.end()) throw Problem{"A file isn't covered by the seal.", shown(f.path)};
+            const Plist& e = *found->second;
+            left.erase(found);
             if (f.kind == File::LINK) {
-                if (f.link != e["symlink"].as_cstr()) throw Problem{"A link points somewhere other than its seal says.", shown(f.path)};
+                if (e["symlink"].kind != Plist::STRING || f.link != e["symlink"].bytes) throw Problem{"A link points somewhere other than its seal says.", shown(f.path)};
             } else {
-                const std::string want = e["hash2"].as_data();
-                if (want.size() != 32 || !f.hashed || memcmp(want.data(), f.sha256, 32)) throw Problem{"A file doesn't match its seal.", shown(f.path)};
-                if (e.has("symlink")) throw Problem{"A file is sealed as a link.", shown(f.path)};
+                const std::string& want = e["hash2"].bytes;
+                if (e["hash2"].kind != Plist::DATA || want.size() != 32 || !f.hashed || memcmp(want.data(), f.sha256, 32)) throw Problem{"A file doesn't match its seal.", shown(f.path)};
+                if (e["symlink"].kind != Plist::NONE) throw Problem{"A file is sealed as a link.", shown(f.path)};
             }
             sealed_++;
         }
-        for (auto& rel : left) if (!omitted(rel)) throw Problem{"A sealed file is missing.", b.rel + ": " + rel};
+        for (auto& x : left) if (!omitted(x.first)) throw Problem{"A sealed file is missing.", b.rel + ": " + x.first};
         sealed_ += left.size();
     }
 };

@@ -30,8 +30,7 @@ static const uint32_t H0[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0
 __attribute__((target("pclmul,sse4.1")))
 static uint32_t crcFold(uint32_t crc, const uint8_t* p, size_t n)
 {
-    // Carry-less folding of 64-byte blocks (Gopal et al., Intel 2009), reflected CRC-32. n is at least 64 and a
-    // multiple of 16; `crc` is in its internal (inverted) form.
+    // Intel's folding trick (Gopal et al., 2009). n has to be at least 64 and a multiple of 16.
     const __m128i k12 = _mm_set_epi64x(0x01c6e41596, 0x0154442bd4), k34 = _mm_set_epi64x(0x00ccaa009e, 0x01751997d0);
     const __m128i k5 = _mm_set_epi64x(0, 0x0163cd6124), poly = _mm_set_epi64x(0x01f7011641, 0x01db710641);
     __m128i a = _mm_xor_si128(_mm_loadu_si128((const __m128i*)p), _mm_cvtsi32_si128((int)crc));
@@ -142,8 +141,8 @@ static bool hasShaNi()
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
 #define BURROW_ARM_SHA2 1
 
-// Three pages at once through the SHA-256 instructions. Each has a latency of several cycles and starts every
-// cycle, so one stream leaves the unit mostly idle; three independent ones fill the gaps.
+// Three pages at once. The SHA instructions take a few cycles each but one can start every cycle, so with a single page
+// the CPU mostly sits there waiting.
 static void pages3(const uint8_t* p, uint8_t* out)
 {
     constexpr int N = 3;
@@ -160,7 +159,7 @@ static void pages3(const uint8_t* p, uint8_t* out)
                 w[l][i] = block < kPage / 64 ? vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + kPage * l + block * 64 + 16 * i))) : vld1q_u32(last + 4 * i);
             }
         }
-        // Unrolled, `w` is only ever indexed by constants and stays in registers.
+        // Unrolled so `w` stays in registers.
 #if defined(__clang__)
 #pragma clang loop unroll(full)
 #endif
@@ -195,7 +194,7 @@ void sha256Pages(const uint8_t* p, size_t n, uint8_t* out)
     for (; n; n--, p += kPage, out += 32) SHA256(p, kPage, out);
 }
 
-// Every iPhone that runs iOS 17 has the CRC instructions; the compiler is told to aim lower.
+// Every iPhone on iOS 17 has these, the compiler just doesn't assume it.
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRC32) || defined(__APPLE__))
 #define BURROW_ARM_CRC 1
 #ifndef __ARM_FEATURE_CRC32

@@ -1,61 +1,202 @@
 #include "identity.h"
-#include "../ZSign/upstream/common/common.h"
-#include "../ZSign/upstream/common/json.h"
-#include "../ZSign/upstream/common/mach-o.h"
-#include "../ZSign/upstream/signing.h"
+#include "apple_certs.h"
+#include "blobs.h"
+#include "bytes.h"
+#include "plist.h"
 #include <cstring>
 #include <ctime>
-#include <openssl/evp.h>
+#include <fstream>
+#include <iterator>
+#include <openssl/bio.h>
+#include <openssl/cms.h>
+#include <openssl/pem.h>
+#include <openssl/pkcs12.h>
+#include <openssl/provider.h>
 #include <openssl/rand.h>
-#include <openssl/rsa.h>
-#include <openssl/sha.h>
 
 namespace burrow {
 
-static std::string sha256(const std::string& s)
+namespace {
+
+struct Free {
+    void operator()(BIO* p) const { BIO_free(p); }
+    void operator()(CMS_ContentInfo* p) const { CMS_ContentInfo_free(p); }
+    void operator()(PKCS12* p) const { PKCS12_free(p); }
+    void operator()(EVP_PKEY* p) const { EVP_PKEY_free(p); }
+    void operator()(X509* p) const { X509_free(p); }
+    void operator()(STACK_OF(X509)* p) const { sk_X509_pop_free(p, X509_free); }
+};
+template <class T> using Held = std::unique_ptr<T, Free>;
+
+std::string readFile(const std::string& path)
 {
-    std::string h(32, 0);
-    SHA256((const uint8_t*)s.data(), s.size(), (uint8_t*)&h[0]);
-    return h;
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
-static std::string base64(const std::string& s)
+Held<BIO> memory(const char* p, size_t n) { return Held<BIO>(BIO_new_mem_buf(p, (int)n)); }
+
+// A profile is a plist inside a signed message.
+bool openProfile(const std::string& file, Plist& out)
 {
-    std::string o((s.size() + 2) / 3 * 4 + 1, 0);
-    o.resize((size_t)EVP_EncodeBlock((uint8_t*)&o[0], (const uint8_t*)s.data(), (int)s.size()));
-    return o;
+    auto in = memory(file.data(), file.size());
+    Held<CMS_ContentInfo> cms(in ? d2i_CMS_bio(in.get(), nullptr) : nullptr);
+    ASN1_OCTET_STRING** content = cms ? CMS_get0_content(cms.get()) : nullptr;
+    if (!content || !*content) return false;
+    return Plist::parse(std::string((const char*)ASN1_STRING_get0_data(*content), (size_t)ASN1_STRING_length(*content)), out);
 }
 
-std::shared_ptr<Identity> Identity::load(const std::string& p12, const std::string& profile, const std::string& password, const std::string& entitlementsFile)
+std::string commonNameOf(X509* certificate)
 {
+    const X509_NAME* name = X509_get_subject_name(certificate);
+    const int at = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+    const ASN1_STRING* s = at < 0 ? nullptr : X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at));
+    return s ? std::string((const char*)ASN1_STRING_get0_data(s), (size_t)ASN1_STRING_length(s)) : "";
+}
+
+bool issued(X509* by, X509* certificate) { return X509_check_issued(by, certificate) == X509_V_OK; }
+
+bool push(STACK_OF(X509)* to, Held<X509> certificate)
+{
+    if (!certificate || !sk_X509_push(to, certificate.get())) return false;
+    certificate.release();
+    return true;
+}
+
+Held<X509> fromPEM(const char* pem)
+{
+    auto in = memory(pem, strlen(pem));
+    return Held<X509>(in ? PEM_read_bio_X509(in.get(), nullptr, nullptr, nullptr) : nullptr);
+}
+
+// Everything from the certificate's issuer up to Apple's root. Uses what's in the .p12 (`own`) if the issuer is there. It
+// might be newer than the ones we know.
+Held<STACK_OF(X509)> chainFor(X509* certificate, STACK_OF(X509)* own)
+{
+    Held<STACK_OF(X509)> chain;
+    for (int i = 0; i < sk_X509_num(own) && !chain; i++)
+        if (issued(sk_X509_value(own, i), certificate)) chain.reset(X509_chain_up_ref(own));
+    if (!chain) {
+        chain.reset(sk_X509_new_null());
+        for (const char* pem : appleIntermediates()) {
+            auto apple = fromPEM(pem);
+            if (apple && issued(apple.get(), certificate)) {
+                if (!chain || !push(chain.get(), std::move(apple))) return nullptr;
+                break;
+            }
+        }
+    }
+    if (!sk_X509_num(chain.get())) return nullptr;
+    for (const char* pem : appleRoots()) {
+        auto root = fromPEM(pem);
+        if (!root) return nullptr;
+        bool wanted = false, there = false;
+        for (int i = 0; i < sk_X509_num(chain.get()); i++) {
+            X509* c = sk_X509_value(chain.get(), i);
+            if (!X509_cmp(root.get(), c)) there = true;
+            else if (issued(root.get(), c)) wanted = true;
+        }
+        if (wanted && !there && !push(chain.get(), std::move(root))) return nullptr;
+    }
+    return chain;
+}
+
+// Two attributes only Apple uses. Both have the code directory's hash: one cut to 20 bytes and in a plist, one whole.
+const char kHashesPlist[] = "1.2.840.113635.100.9.1", kHashes[] = "1.2.840.113635.100.9.2";
+
+std::string hashesPlist(const std::string& hash)
+{
+    Plist data, list, all;
+    data.kind = Plist::DATA;
+    data.bytes = hash.substr(0, 20);
+    list.kind = Plist::ARRAY;
+    list.values = {data};
+    all.kind = Plist::DICT;
+    all.keys = {"cdhashes"};
+    all.values = {list};
+    return all.xml();
+}
+
+const std::string kSHA256 = std::string("\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x04\x20", 13);    // its OID, then a 32-byte string
+
+} // namespace
+
+std::shared_ptr<Identity> Identity::load(const std::string& p12, const std::string& profile, const std::string& password)
+{
+    // Old .p12 files use ciphers that OpenSSL doesn't load by itself any more. Loading one means asking for the rest too.
+    static OSSL_PROVIDER *const usual = OSSL_PROVIDER_load(nullptr, "default"), *const legacy = OSSL_PROVIDER_load(nullptr, "legacy");
+    (void)usual, (void)legacy;
+
     auto id = std::make_shared<Identity>();
-    if (!id->asset.Init("", p12, profile, entitlementsFile, password, false, true, false)) return nullptr;
-    EVP_PKEY* key = (EVP_PKEY*)id->asset.PrivateKey();
-    id->key_ = std::shared_ptr<void>(key, [](void*) {});    // the asset owns it
-    std::string sample = id->classic("size");
+    id->profile = readFile(profile);
+    Plist plist;
+    if (!openProfile(id->profile, plist)) return nullptr;
+    const Plist& teams = plist["TeamIdentifier"];
+    if (teams.kind == Plist::ARRAY && !teams.values.empty()) id->team = teams.values[0].string();
+    if (id->team.empty()) return nullptr;
+    if (plist["Entitlements"].kind == Plist::DICT) id->entitlements = plist["Entitlements"].xml();
+
+    Held<BIO> in(BIO_new_file(p12.c_str(), "rb"));
+    Held<PKCS12> box(in ? d2i_PKCS12_bio(in.get(), nullptr) : nullptr);
+    if (!box) return nullptr;
+    EVP_PKEY* key = nullptr;
+    X509* certificate = nullptr;
+    STACK_OF(X509)* others = nullptr;
+    const bool open = PKCS12_parse(box.get(), password.c_str(), &key, &certificate, &others) == 1;
+    id->key_ = std::shared_ptr<EVP_PKEY>(key, Free());
+    id->certificate_ = std::shared_ptr<X509>(certificate, Free());
+    Held<STACK_OF(X509)> rest(others);
+    if (!open || !key) return nullptr;
+
+    // Some .p12 files only have the key. The profile has the certificate too.
+    if (!certificate || !X509_check_private_key(certificate, key)) {
+        id->certificate_.reset();
+        for (auto& der : plist["DeveloperCertificates"].values) {
+            const uint8_t* p = (const uint8_t*)der.bytes.data();
+            Held<X509> c(d2i_X509(nullptr, &p, (long)der.bytes.size()));
+            if (c && X509_check_private_key(c.get(), key)) { id->certificate_ = std::move(c); break; }
+        }
+        if (!id->certificate_) return nullptr;
+    }
+    id->commonName = commonNameOf(id->certificate_.get());
+    if (id->commonName.empty()) return nullptr;
+    id->chain_ = chainFor(id->certificate_.get(), rest.get());
+    if (!id->chain_) return nullptr;
+
+    const std::string sample = id->fromScratch("size");
     if (sample.empty()) return nullptr;
-    // An ECDSA signature is a few bytes shorter when its numbers happen to be small.
+    // ECDSA signatures vary by a few bytes.
     id->cmsSize = sample.size() + (EVP_PKEY_base_id(key) == EVP_PKEY_RSA ? 0 : 16);
     id->refresh();
     return id;
 }
 
-std::string Identity::classic(const std::string& cd) const
+// Lets OpenSSL do it. "" if it can't.
+std::string Identity::fromScratch(const std::string& cd) const
 {
-    std::string slot;
-    ZSignAsset* a = const_cast<ZSignAsset*>(&asset);        // GenerateCMS only reads it
-    if (!ZSign::SlotBuildCMSSignature(a, cd, "", slot)) return "";
-    return slot;
+    const std::string hash = sha256(cd), plist = hashesPlist(hash), sequence = "\x30\x2d" + kSHA256 + hash;
+    const unsigned flags = CMS_PARTIAL | CMS_DETACHED | CMS_NOSMIMECAP | CMS_BINARY;
+    auto in = memory(cd.data(), cd.size());
+    Held<BIO> out(BIO_new(BIO_s_mem()));
+    Held<CMS_ContentInfo> cms(CMS_sign(nullptr, nullptr, chain_.get(), nullptr, flags));
+    if (!in || !out || !cms) return "";
+    CMS_SignerInfo* signer = CMS_add1_signer(cms.get(), certificate_.get(), key_.get(), EVP_sha256(), flags);
+    if (!signer
+        || !CMS_signed_add1_attr_by_txt(signer, kHashesPlist, V_ASN1_OCTET_STRING, plist.data(), (int)plist.size())
+        || !CMS_signed_add1_attr_by_txt(signer, kHashes, V_ASN1_SEQUENCE, sequence.data(), (int)sequence.size())
+        || !CMS_final(cms.get(), in.get(), nullptr, flags) || !i2d_CMS_bio(out.get(), cms.get())) return "";
+    char* p;
+    const long n = BIO_get_mem_data(out.get(), &p);
+    return blob(kCMSMagic, std::string(p, (size_t)n));
 }
 
-// The one place `needle` occurs, or npos.
+// npos if it's there twice, too.
 static size_t only(const std::string& in, const std::string& needle)
 {
     size_t at = in.find(needle);
     return at == std::string::npos || in.find(needle, at + 1) != std::string::npos ? std::string::npos : at;
 }
 
-// Reads a DER header at `at`; false when it runs past the end.
 static bool der(const std::string& s, size_t at, uint8_t& tag, size_t& header, size_t& length)
 {
     if (at + 2 > s.size()) return false;
@@ -75,17 +216,15 @@ static bool der(const std::string& s, size_t at, uint8_t& tag, size_t& header, s
 
 bool Identity::makeTemplate(Template& t) const
 {
-    EVP_PKEY* key = (EVP_PKEY*)key_.get();
-    if (EVP_PKEY_base_id(key) != EVP_PKEY_RSA) return false;
+    if (EVP_PKEY_base_id(key_.get()) != EVP_PKEY_RSA) return false;
     std::string cd(64, 0);
     if (RAND_bytes((uint8_t*)&cd[0], 64) != 1) return false;
-    t.bytes = classic(cd);
+    t.bytes = fromScratch(cd);
     if (t.bytes.size() != cmsSize) return false;
 
-    // The digest occurs twice: as messageDigest (OCTET STRING directly in a SET) and in CDHashes2 (after the SHA-256
-    // object identifier).
+    // The hash is in there twice, once as messageDigest and once in Apple's attribute.
     const std::string h = sha256(cd);
-    const std::string digest = std::string("\x31\x22\x04\x20", 4) + h, second = std::string("\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x04\x20", 13) + h;
+    const std::string digest = std::string("\x31\x22\x04\x20", 4) + h, second = kSHA256 + h;
     const std::string plist = base64(h.substr(0, 20));
     t.digest = only(t.bytes, digest);
     t.hash2 = only(t.bytes, second);
@@ -94,7 +233,7 @@ bool Identity::makeTemplate(Template& t) const
     t.digest += 4;
     t.hash2 += 13;
 
-    // ContentInfo > [0] > SignedData > ... > SET OF SignerInfo, the last element of everything around it.
+    // Walk down to the SignerInfo, which is the last thing in there.
     size_t at = 8, header, length;
     uint8_t tag;
     auto enter = [&](uint8_t want) { if (!der(t.bytes, at, tag, header, length) || tag != want) return false; at += header; return true; };
@@ -112,7 +251,7 @@ bool Identity::makeTemplate(Template& t) const
     auto inside = [&](size_t p, size_t n) { return p >= t.signedAttrs && p + n <= t.signedAttrs + t.signedAttrsLength; };
     if (!inside(t.digest, 32) || !inside(t.hash2, 32) || !inside(t.plistHash, 28)) return false;
 
-    // Trust it only once it reproduces OpenSSL's own signature for this CodeDirectory (RSA PKCS#1 is deterministic).
+    // RSA always gives the same signature, so ours has to match OpenSSL's exactly. If not, don't use it.
     return patched(t, cd) == t.bytes;
 }
 
@@ -123,12 +262,12 @@ std::string Identity::patched(const Template& t, const std::string& cd) const
     out.replace(t.digest, 32, h);
     out.replace(t.hash2, 32, h);
     out.replace(t.plistHash, 28, base64(h.substr(0, 20)));
-    // Signed as a SET OF, stored with an implicit [0] tag.
+    // It's stored with another tag than the one that's signed.
     std::string attrs = out.substr(t.signedAttrs, t.signedAttrsLength);
     attrs[0] = 0x31;
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
     size_t n = t.signatureLength;
-    bool ok = ctx && EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, (EVP_PKEY*)key_.get()) == 1 &&
+    bool ok = ctx && EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, key_.get()) == 1 &&
         EVP_DigestSign(ctx, (uint8_t*)&out[t.signature], &n, (const uint8_t*)attrs.data(), attrs.size()) == 1 && n == t.signatureLength;
     EVP_MD_CTX_free(ctx);
     return ok ? out : "";
@@ -137,9 +276,9 @@ std::string Identity::patched(const Template& t, const std::string& cd) const
 void Identity::refresh()
 {
     auto t = std::make_shared<Template>();
-    std::shared_ptr<const Template> made;
-    if (makeTemplate(*t)) made = t;
-    std::atomic_store(&template_, made);
+    std::shared_ptr<const Template> good;
+    if (makeTemplate(*t)) good = t;
+    std::atomic_store(&template_, good);
     refreshes_++;
     made_ = (int64_t)time(nullptr);
 }
@@ -167,7 +306,7 @@ std::string Identity::cms(const std::string& cd) const
         std::string s = patched(*t, cd);
         if (!s.empty()) return s;
     }
-    return classic(cd);
+    return fromScratch(cd);
 }
 
 } // namespace burrow

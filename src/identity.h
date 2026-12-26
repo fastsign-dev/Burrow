@@ -1,8 +1,9 @@
-// The certificate, key and profile, ready to sign many files quickly.
+// The certificate and profile, and signing with them quickly.
 #pragma once
-#include "../ZSign/upstream/openssl.h"
 #include <atomic>
 #include <memory>
+#include <openssl/evp.h>
+#include <openssl/x509.h>
 #include <string>
 #include <vector>
 
@@ -10,26 +11,26 @@ namespace burrow {
 
 class Identity {
 public:
-    // Loads the p12 and profile exactly as the classic pipeline does. Null when they can't be used.
-    static std::shared_ptr<Identity> load(const std::string& p12, const std::string& profile, const std::string& password,
-                                          const std::string& entitlementsFile = "");
+    // Null if something can't be read, the two don't match, or it isn't a developer certificate.
+    static std::shared_ptr<Identity> load(const std::string& p12, const std::string& profile, const std::string& password);
 
-    ZSignAsset asset;
-    size_t cmsSize = 0;            // of the CMS slot, its 8-byte header included; the most it can be for EC keys
+    std::string commonName, team;
+    std::string profile;           // the file as it is
+    std::string entitlements;      // everything the profile allows
+    size_t cmsSize = 0;            // size of a signature, header and all. For EC keys, the most it can be
 
-    // A new signing time for the signatures that follow. Call before signing an app.
+    // Moves the signing time to now. Call it before signing an app.
     void refresh();
-    // The same, only when the current signing time is older than this. Signatures made with one signing time can be
-    // reused when an app is signed again.
+    // The same, but only if it's older than this. Signatures with the same time can be reused.
     void refreshAfter(double seconds);
-    // Changes whenever the same CodeDirectory would be signed differently.
+    // If this is the same, so is the signature.
     std::string stamp() const;
-    // The CMS slot for one CodeDirectory. Thread safe.
+    // Signs a code directory. From any thread.
     std::string cms(const std::string& codeDirectory) const;
 
 private:
-    // One CMS made by OpenSSL whose digests are patched for every further file: what differs between two files is
-    // three hashes and the RSA signature over them, all of fixed size.
+    // OpenSSL is slow at making signatures. But two of them only differ in three hashes and the RSA signature, and those
+    // never change size. So let OpenSSL make one and patch it for every other file.
     struct Template {
         std::string bytes;                             // with the slot header
         size_t digest = 0, plistHash = 0, hash2 = 0;   // where the values go
@@ -37,13 +38,15 @@ private:
     };
     bool makeTemplate(Template& t) const;
     std::string patched(const Template& t, const std::string& codeDirectory) const;
-    std::string classic(const std::string& codeDirectory) const;
-    std::shared_ptr<const Template> template_;         // null: every CMS is made by OpenSSL
+    std::string fromScratch(const std::string& codeDirectory) const;
+    std::shared_ptr<const Template> template_;         // null if that doesn't work, then it's OpenSSL every time
     std::atomic<int64_t> made_{0};
     std::atomic<uint64_t> refreshes_{0};
-    const uint64_t number_ = next();                   // no two identities of a process share one
+    const uint64_t number_ = next();                   // unique in this process
     static uint64_t next();
-    std::shared_ptr<void> key_;                        // EVP_PKEY
+    std::shared_ptr<EVP_PKEY> key_;
+    std::shared_ptr<X509> certificate_;
+    std::shared_ptr<STACK_OF(X509)> chain_;            // from its issuer up to Apple's root
 };
 
 } // namespace burrow

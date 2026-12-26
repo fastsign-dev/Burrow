@@ -1,6 +1,5 @@
 #include "skeleton.h"
-#include "../ZSign/upstream/common/common.h"
-#include "../ZSign/upstream/common/json.h"
+#include "plist.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -14,7 +13,7 @@ namespace burrow {
 
 namespace {
 
-constexpr uint64_t kWhole = 1 << 20;           // odd files up to this size are written as they are
+constexpr uint64_t kWhole = 1 << 20;           // odd files smaller than this are just written out
 
 struct Fd {
     int fd;
@@ -48,14 +47,14 @@ bool get(int fd, void* p, size_t n, uint64_t at)
 std::string parentOf(const std::string& p) { size_t at = p.rfind('/'); return at == std::string::npos ? "" : p.substr(0, at); }
 std::string baseName(const std::string& p) { size_t at = p.rfind('/'); return at == std::string::npos ? p : p.substr(at + 1); }
 
-// Files whose contents the app's code reads or changes.
+// Files someone might want to read or change.
 bool wanted(const std::string& path)
 {
     const std::string name = baseName(path);
     return name == "Info.plist" || name == "InfoPlist.strings" || name == "InfoPlist.loctable" || name == "embedded.mobileprovision";
 }
 
-// What BundleHygiene removes of an old signature. The seal itself stays out: it's large, and is replaced anyway.
+// Leftovers of an old signature that should go. Not the seal, that's big and gets replaced anyway.
 bool leftover(const std::string& path)
 {
     if (baseName(path) == "CodeResources") return baseName(parentOf(path)) != "_CodeSignature";
@@ -63,7 +62,7 @@ bool leftover(const std::string& path)
     return false;
 }
 
-// By its name: the kinds BundleHygiene and the planner look at.
+// Going by its name.
 bool isBundle(const std::string& path)
 {
     const std::string name = baseName(path);
@@ -101,7 +100,7 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
             items_[need[i]] = Item{nullptr};
         }
     };
-    // A folder counts when it could be a bundle, or is one of the app's own. A big app has thousands that don't.
+    // Only folders at the top or with a dot in the name. A big app has thousands of others.
     auto need = [&](const std::string& path) {
         for (std::string p = path; !p.empty() && !items_.count(p) && plain_.insert(p).second; p = parentOf(p))
             if (std::count(p.begin(), p.end(), '/') < 3 || baseName(p).find('.') != std::string::npos) return addFolder(p);
@@ -125,7 +124,7 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
     for (Entry* e : source_.sorted) {
         if (e->watch) continue;
         if (e->type == Entry::LINK) {
-            // Before it exists: what edits the stand-in writes through links.
+            // Whatever it points at has to be there first, since edits go through links.
             const std::string to = follow(e->path);
             auto file = source_.byPath.find(to);
             if (file != source_.byPath.end()) addFile(file->second);
@@ -138,14 +137,14 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
         const bool plist = baseName(e->path) == "Info.plist";
         if (e->machMagic || e->mach || wanted(e->path) || leftover(e->path)) addFile(e);
         if (!plist) continue;
-        // An executable that isn't code decides what happens to its bundle, so it must be there too.
+        // Even if it isn't code, whoever edits this needs to see that.
         const std::string bundle = parentOf(e->path);
-        jvalue v;
-        if (e->size > 16 << 20 || !v.read_plist(source_.contents(*e))) {
+        Plist info;
+        if (e->size > 16 << 20 || !Plist::parse(source_.contents(*e), info)) {
             if (isBundle(bundle) && !onlyResources(source_, bundle, *e)) throw Unsupported("can't be read by the signer", e->path);
             continue;
         }
-        const std::string exe = v["CFBundleExecutable"].as_cstr();
+        const std::string exe = info["CFBundleExecutable"].string();
         if (exe.empty()) continue;
         const std::string path = bundle + "/" + exe;
         auto it = source_.byPath.find(path);
@@ -153,7 +152,7 @@ Skeleton::Skeleton(Source& source, const std::string& folder) : source_(source),
         else if (plain_.count(path)) addFolder(path);
         else if (it != source_.byPath.end() || exe.find('/') != std::string::npos) indirect.push_back(path);
     }
-    // One reached through links may be there for the unpacked app and not here.
+    // Reached through links, so it might exist in the real app and not here.
     for (auto& path : indirect) {
         struct stat st;
         if (stat((folder_ + "/" + path).c_str(), &st)) throw Unsupported("names an executable that can't be followed", parentOf(path));
@@ -211,7 +210,7 @@ void Skeleton::write(const std::string& path, const Entry& e, Item& item)
         if (!put(f.fd, s.data(), s.size(), 0)) failed(path);
         return;
     }
-    // Only looked at to see that it isn't code.
+    // Enough to see it isn't code.
     std::string head(4096, 0);
     Reader(e).read((uint8_t*)&head[0], head.size());
     if (ftruncate(f.fd, (off_t)e.size) || !put(f.fd, head.data(), head.size(), 0)) failed(path);
@@ -237,7 +236,7 @@ bool Skeleton::mentions(const std::string& path, const std::vector<std::string>&
     const Entry& e = *it->second.entry;
     size_t longest = 1;
     for (auto& n : names) longest = std::max(longest, n.size());
-    // What each piece starts with is the end of the one before it, so a name across the two is found as well.
+    // Pieces overlap a bit, so a name on the edge isn't missed.
     std::string piece(Reader::kChunk + longest, 0);
     size_t kept = 0;
     Reader reader(e);
@@ -272,7 +271,7 @@ Edits Skeleton::edits() const
         if (!d) throw Unsupported("couldn't be read back", dir);
         std::vector<std::string> names;
         for (errno = 0; dirent* x = readdir(d.get()); errno = 0) if (strcmp(x->d_name, ".") && strcmp(x->d_name, "..")) names.push_back(x->d_name);
-        std::sort(names.begin(), names.end());    // the folder's own order changes from one stand-in to the next
+        std::sort(names.begin(), names.end());    // the order on disk is random
         if (errno) throw Unsupported("couldn't be read back", dir);
         for (auto& name : names) {
             const std::string path = dir + "/" + name, real = folder_ + "/" + path;
@@ -303,7 +302,7 @@ Edits Skeleton::edits() const
             const uint64_t size = (uint64_t)st.st_size;
             if (!old) {
                 if (plain_.count(path)) throw Unsupported("became a file", path);
-                // A name the skeleton left out is replaced; anything else is new.
+                // Was in the app but not in the skeleton, so it's a replacement.
                 out.files[path] = slurp(f.fd, path, size);
                 out.written.insert(path);
                 continue;

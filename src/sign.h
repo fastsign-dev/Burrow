@@ -1,5 +1,5 @@
-// Turns an opened IPA into its signed version without writing it anywhere: decides every size first, so the IPA can
-// be served at once, then fills in hashes and signatures as they become known.
+// Works out the signed IPA without writing it anywhere. Sizes come first, so it can already be served while the hashes
+// and signatures are still being filled in.
 #pragma once
 #include "identity.h"
 #include "source.h"
@@ -7,13 +7,13 @@
 
 namespace burrow {
 
-// What happens to the app before it is signed. Paths are full archive paths (Payload/X.app/...).
+// What to change before signing. Paths are the full ones, Payload/X.app/...
 struct Edits {
-    std::set<std::string> removed;                               // files, or folders with everything in them
+    std::set<std::string> removed;                               // files or whole folders
     std::map<std::string, std::string> files;                    // new or replaced files
-    std::set<std::string> written;                               // those of `files` that don't take over an old one's mode
+    std::set<std::string> written;                               // the ones in `files` that ignore the old file's mode
     std::set<std::string> folders;                               // new folders
-    std::map<std::string, std::vector<std::string>> heads;       // Mach-O headers: one per slice, same lengths as before
+    std::map<std::string, std::vector<std::string>> heads;       // Mach-O headers, one per slice. Same length as before
     std::map<std::string, std::string> fatHeads;
 };
 
@@ -21,17 +21,17 @@ struct Request {
     std::shared_ptr<Identity> identity;
     std::map<std::string, std::string> entitlements;             // by path inside the app, "/" is the app
     Edits edits;
-    bool keepOldSignatures = false;                              // for comparing with the classic signer, which leaves
-                                                                 // the old signature's bytes behind the new one
+    bool keepOldSignatures = false;                              // zsign leaves the end of the old signature in the file.
+                                                                 // Only for comparing the two
 };
 
-// Part of a finished file.
+// A finished file is a list of these.
 struct Piece {
     enum Kind { BYTES, SOURCE, ZERO, BLOB } kind;
     uint64_t length;
     std::string bytes;                                           // BYTES; BLOB once it is signed
     uint64_t offset = 0;                                         // SOURCE: where in the original
-    const uint32_t* crc = nullptr;                               // SOURCE: its checksum, when hashing the original gives it
+    const uint32_t* crc = nullptr;                               // SOURCE: if hashing already worked it out
 };
 
 struct Node {
@@ -40,7 +40,7 @@ struct Node {
     uint32_t mode = 0;                                           // with the file type bits
     Entry* entry = nullptr;
     const std::string* link = nullptr;
-    int mach = -1, seal = -1;                                    // index in Signing::machs, or of the bundle whose CodeResources this is
+    int mach = -1, seal = -1;                                    // into Signing::machs, or the bundle this is the seal of
 };
 
 struct MachOutput {
@@ -51,10 +51,10 @@ struct MachOutput {
     struct Slice { uint64_t length = 0, room = 0; size_t blobSize = 0; int headPiece = -1, blobPiece = -1; };
     std::vector<Slice> slices;
     std::vector<Piece> pieces;
-    std::string start;                                           // `simple` files: everything in front of the code,
-    size_t startPieces = 0;                                      // and how many pieces that and the code are
+    std::string start;                                           // everything before the code, in `simple` files,
+    size_t startPieces = 0;                                      // and how many pieces that is, code included
     uint64_t size = 0;
-    bool digested = false;                                       // sealed by a bundle, so its hashes are needed
+    bool digested = false;                                       // a bundle lists it, so it needs hashing
     // Results
     uint32_t crc = 0;
     uint8_t sha1[20], sha256[32];
@@ -66,7 +66,7 @@ struct Bundle {
     int parent = -1, exe = -1, sealNode = -1;
     std::atomic<int> pending{0};
     std::string seal;                                            // CodeResources
-    size_t sealed = 0;                                           // how many files it lists, in the list iOS reads
+    size_t sealed = 0;                                           // files in the list iOS reads
     struct Hole { int node; bool sha256; size_t at; };
     std::vector<Hole> holes;
     // Results
@@ -76,13 +76,13 @@ struct Bundle {
 
 class Signing {
 public:
-    // Plans everything. Throws Unsupported. `source` must outlive this object.
+    // Does all the planning, or throws. Keep `source` around for as long as this.
     Signing(Source& source, Request request);
-    ~Signing();                                                  // stops and waits for its own work
+    ~Signing();                                                  // stops, and waits for what's running
 
-    void start();                                                // hashes and signs in the background
+    void start();                                                // in the background
     void cancel() { fail(Unsupported("cancelled")); }
-    void wait();                                                 // until all is done; throws Unsupported
+    void wait();                                                 // until it's all signed, or throws
     bool finished() const { return left_.load() == 0; }
 
     std::string app;                                             // Payload/X.app
@@ -90,7 +90,6 @@ public:
     std::vector<std::unique_ptr<MachOutput>> machs;
     std::vector<std::unique_ptr<Bundle>> bundles;                // [0] is the app
 
-    // Blocks until the node's contents are known.
     void waitFor(const Node& n);
     void readMach(MachOutput& m, uint64_t offset, uint8_t* to, size_t n, bool ahead = true);
 
@@ -103,22 +102,22 @@ private:
     void planSeal(int b);
     int find(const std::string& path) const;                     // node index or -1
     int resolve(const std::string& base, const std::string& rel, bool within, std::string* why) const;
-    int bundleOf(const std::string& path) const;                 // nearest enclosing bundle
+    int bundleOf(const std::string& path) const;                 // the nearest one around it
     std::string text(const std::string& path);                   // contents of a file, by path; "" when absent
     size_t blobSize(const std::string& identifier, bool executable, const std::string& entitlements, bool sealed, uint64_t codeLength) const;
-    std::string blob(MachOutput& m, size_t slice, const std::string* resources);
+    std::string signature(MachOutput& m, size_t slice, const std::string* resources);
     void finishMach(int i);
     void machDone(int i);
     std::string signingKey(const MachOutput& m, const std::string& resources) const;
     void sealBundle(int b);
-    void step(int b);                                            // one thing a bundle waited for is done
+    void step(int b);                                            // one less thing to wait for
     void run(std::function<void()> f);
     void fail(const Unsupported& u);
 
     Source& source_;
     Request req_;
     const std::string signer_;
-    std::set<std::string> owned_;                                // paths of folders and files that aren't in the source
+    std::set<std::string> owned_;                                // paths that aren't in the IPA
     std::map<std::string, int> byBundlePath_;
     std::mutex lock_;
     std::condition_variable changed_;
@@ -128,7 +127,7 @@ private:
     std::unique_ptr<Unsupported> error_;
 };
 
-// The final headers a thin Mach-O can end up with, for hashing ahead of the plan.
+// Guesses what a Mach-O's header will be once it's signed, so hashing can get going.
 std::vector<std::string> likelyHeads(const Entry& e, const Identity* identity);
 
 } // namespace burrow

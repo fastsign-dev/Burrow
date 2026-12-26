@@ -1,5 +1,4 @@
 #include "pool.h"
-#include "../ZSign/upstream/common/common.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -31,7 +30,6 @@ void Pool::add(uint64_t priority, std::function<void()> task)
 
 void Pool::work()
 {
-    ZLog::Quiet quiet;
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif

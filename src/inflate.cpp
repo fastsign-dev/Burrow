@@ -5,7 +5,7 @@ namespace burrow {
 
 namespace {
 
-// Table entries. The low byte is always the number of bits to drop from the bit buffer.
+// Table entries. The low byte is how many bits to drop.
 //   literal   kLit | byte << 16 | codeLength
 //   match     base << 16 | codeLength << 8 | codeLength + extraBits
 //   subtable  kSpecial | kSub | start << 16 | subtableBits << 8 | primaryBits
@@ -54,8 +54,7 @@ inline unsigned reverse(unsigned code, unsigned len)
     return r;
 }
 
-// Builds a decode table. Accepts exactly what zlib accepts: complete codes, and for the two real alphabets a code
-// with no symbols or a single one-bit symbol.
+// Takes exactly what zlib takes: complete codes, or for the two real alphabets no symbols at all or a single one-bit one.
 bool build(uint32_t* table, size_t capacity, int primary, const uint8_t* lens, unsigned n, Kind kind)
 {
     unsigned count[16] = {0};
@@ -81,14 +80,14 @@ bool build(uint32_t* table, size_t capacity, int primary, const uint8_t* lens, u
     for (unsigned l = 1; l < 16; l++) { code = (code + (l > 1 ? count[l - 1] : 0)) << 1; next[l] = code; }
 
     unsigned idx = 0;
-    // Codes that fit the primary table, replicated over every index that ends in them.
+    // Short codes go straight in the table, at every index that ends in them.
     for (unsigned l = 1; l <= maxLen && l <= (unsigned)primary; l++) {
         for (unsigned k = 0; k < count[l]; k++) {
             uint32_t e = withLength(entryFor(kind, sorted[idx++]), l);
             for (size_t j = reverse(next[l]++, l); j < size; j += (size_t)1 << l) table[j] = e;
         }
     }
-    // Longer codes, grouped by their first `primary` bits into subtables behind the primary table.
+    // Longer ones get a subtable for each set of first `primary` bits.
     size_t used = size;
     unsigned curPrefix = ~0u;
     unsigned subBits = 0;
@@ -99,7 +98,7 @@ bool build(uint32_t* table, size_t capacity, int primary, const uint8_t* lens, u
             unsigned prefix = rev & (unsigned)(size - 1);
             if (prefix != curPrefix) {
                 curPrefix = prefix;
-                // The smallest subtable that the remaining codes of this prefix fill completely.
+                // As small as it can be for the codes that are left.
                 subBits = l - (unsigned)primary;
                 int room = (1 << subBits) - (int)(count[l] - k);
                 while (room > 0 && subBits + (unsigned)primary < maxLen) {
@@ -143,8 +142,7 @@ void Inflate::init(const uint8_t* in, size_t inLen, uint64_t startBit)
     }
 }
 
-// Fills the bit buffer a byte at a time. Past the end of the input it supplies zero bits and counts them, so running
-// out shows up as "used more than there was" and never as a read out of bounds.
+// The slow way. Past the end it makes up zeros and counts them, so we notice afterwards instead of reading out of bounds.
 void Inflate::refillSlow()
 {
     while (bits_ < 56) {
@@ -239,7 +237,7 @@ bool Inflate::header()
     buf_ >>= 3;
     bits_ -= 3;
     if (type == 0) {
-        // Back to a byte boundary, returning the whole bytes still in the bit buffer.
+        // Back to a whole byte. Give back what we read too much of.
         bits_ -= bits_ & 7;
         uint64_t back = bits_ / 8;
         if (back < overrun_) return false;
@@ -286,8 +284,7 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
             continue;
         }
 
-        // Huffman block. The fast loop needs 8 readable bytes for each refill (two per round) and room for a full
-        // match; the slow loop below finishes the last symbols one at a time.
+        // The fast loop needs some room at both ends. The slow one below does the last few symbols.
         const uint8_t* in = in_;
         uint64_t buf = buf_;
         unsigned bits = bits_;
@@ -299,7 +296,7 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
         if (overrun_ == 0) {
 #define BURROW_REFILL() do { buf |= load64(in) << bits; in += (63 - bits) >> 3; bits |= 56; } while (0)
 #define BURROW_DROP(e) do { buf >>= (uint8_t)(e); bits -= (uint8_t)(e); } while (0)
-            // The next entry is looked up before the current match is copied, so the two overlap in the CPU.
+            // Look up the next entry before copying, so the CPU can do both at once.
             if (in < inFast && op < limit) {
                 BURROW_REFILL();
                 uint32_t e = lit[buf & litMask];
@@ -363,7 +360,7 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
                         e = lit[buf & litMask];
                     }
                     if (off >= 8) {
-                        // Most matches are short: a fixed 40 bytes costs less than guessing the length.
+                        // Most matches are short. Always copying 40 bytes beats checking.
                         copy8(d, src); copy8(d + 8, src + 8); copy8(d + 16, src + 16); copy8(d + 24, src + 24); copy8(d + 32, src + 32);
                         if (len > 40) {
                             d += 40; src += 40;
@@ -373,8 +370,7 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
                         uint64_t v = 0x0101010101010101ull * *src;
                         do { memcpy(d, &v, 8); d += 8; } while (d < op);
                     } else {
-                        // Eight bytes one at a time, then words from a whole number of patterns back: each word adds
-                        // `step` good bytes and the next one covers the rest.
+                        // The source overlaps. Do eight bytes by hand, then whole words from a few repeats back.
                         const size_t step = 8 - 8 % off;
                         for (int k = 0; k < 8; k++) d[k] = src[k];
                         d += 8;
@@ -428,8 +424,7 @@ Inflate::Status Inflate::run(uint8_t*& opRef, uint8_t* limit, const uint8_t* fir
             continue;
         }
         if (op >= limit) { opRef = op; return MORE; }
-        // Neither ended nor full: the fast loop handed over near the end of the input, and the slow loop only stops
-        // for a reason above, so go round again.
+        // Not finished and not full, so go again.
     }
 }
 

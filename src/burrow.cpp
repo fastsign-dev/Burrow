@@ -1,15 +1,14 @@
-#include "include/burrow.h"
-#include "../ZSign/upstream/common/common.h"
+#include "burrow.h"
 #include "check.h"
 #include "ipa.h"
 #include "skeleton.h"
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <new>
 #include <set>
 #include <openssl/crypto.h>
-#include <openssl/provider.h>
 
 using namespace burrow;
 
@@ -37,20 +36,18 @@ struct bw_signed {
 
 namespace {
 
-void explain(zs_error* err, const std::string& reason, const std::string& file = "")
+void explain(bw_error* err, const std::string& reason, const std::string& file = "")
 {
     if (!err) return;
     snprintf(err->reason, sizeof(err->reason), "%s", reason.c_str());
     snprintf(err->file, sizeof(err->file), "%s", file.c_str());
 }
 
-// Runs `f` with everything it can throw turned into an error code, and without its messages reaching a classic
-// signing that runs at the same time.
+// Turns exceptions into error codes.
 template <class F>
-int guarded(zs_error* err, F f)
+int guarded(bw_error* err, F f)
 {
     if (err) memset(err, 0, sizeof(*err));
-    ZLog::Quiet quiet;
     try { return f(); }
     catch (const Unsupported& u) { explain(err, u.reason, u.file); return u.damaged ? BW_DAMAGED : BW_UNSUPPORTED; }
     catch (const std::bad_alloc&) { explain(err, "out of memory"); return BW_UNSUPPORTED; }
@@ -59,7 +56,7 @@ int guarded(zs_error* err, F f)
 
 std::string relative(const std::string& path, const std::string& app) { return path == app ? "/" : path.substr(app.size() + 1); }
 
-// One path component after another, nothing clever.
+// No "..", no empty parts, nothing clever.
 bool plain(const std::string& p)
 {
     if (p.empty()) return false;
@@ -74,28 +71,26 @@ bool plain(const std::string& p)
 
 } // namespace
 
-extern "C" int bw_identity_load(const char* p12, const char* password, const char* profile, bw_identity** out, zs_error* err)
+extern "C" int bw_identity_load(const char* p12, const char* password, const char* profile, bw_identity** out, bw_error* err)
 {
     return guarded(err, [&] {
-        static std::once_flag once;
-        std::call_once(once, [] { OSSL_PROVIDER_load(nullptr, "default"); OSSL_PROVIDER_load(nullptr, "legacy"); });
         std::string word = password ? password : "";
         auto id = Identity::load(p12, profile, word);
         OPENSSL_cleanse(&word[0], word.size());
-        if (!id) { explain(err, "Couldn't load the certificate and profile."); return (int)ZS_ERR_IDENTITY; }
+        if (!id) { explain(err, "Couldn't load the certificate and profile."); return (int)BW_BAD_IDENTITY; }
         *out = new bw_identity{id};
-        return (int)ZS_OK;
+        return (int)BW_OK;
     });
 }
 
 extern "C" void bw_identity_free(bw_identity* identity) { delete identity; }
 
-extern "C" int bw_open(const char* path, const bw_identity* identity, bw_source** out, zs_error* err)
+extern "C" int bw_open(const char* path, const bw_identity* identity, bw_source** out, bw_error* err)
 {
     return guarded(err, [&] {
         std::shared_ptr<Identity> id = identity ? identity->identity : nullptr;
         *out = new bw_source{Source::open(path, [id](const Entry& e) { return likelyHeads(e, id.get()); })};
-        return (int)ZS_OK;
+        return (int)BW_OK;
     });
 }
 
@@ -125,16 +120,16 @@ extern "C" uint64_t bw_unpacked(const bw_source* source)
     return n;
 }
 
-extern "C" int bw_wait(bw_source* source, zs_error* err)
+extern "C" int bw_wait(bw_source* source, bw_error* err)
 {
-    return guarded(err, [&] { source->source->waitAll(); return (int)ZS_OK; });
+    return guarded(err, [&] { source->source->waitAll(); return (int)BW_OK; });
 }
 
 extern "C" char* bw_odd_names(const bw_source* source, size_t* length)
 {
     std::string all;
     std::set<std::string> seen;
-    // Folders too, whether or not the archive lists them: two of them can be one folder to iOS.
+    // Folders too. iOS can take two of them for the same one.
     for (auto& e : source->source->entries) {
         const size_t odd = (size_t)(std::find_if(e->path.begin(), e->path.end(), [](char c) { return c & 0x80; }) - e->path.begin());
         for (size_t end = e->path.size(); end != std::string::npos && end > odd; end = e->path.rfind('/', end - 1)) {
@@ -149,33 +144,35 @@ extern "C" char* bw_odd_names(const bw_source* source, size_t* length)
     return c;
 }
 
-extern "C" int bw_tree_make(bw_source* source, const char* folder, bw_tree** out, zs_error* err)
+extern "C" int bw_tree_make(bw_source* source, const char* folder, bw_tree** out, bw_error* err)
 {
     return guarded(err, [&] {
         std::unique_ptr<bw_tree> t(new bw_tree);
         t->source = source->source;
         t->skeleton.reset(new Skeleton(*t->source, folder));
         *out = t.release();
-        return (int)ZS_OK;
+        return (int)BW_OK;
     });
 }
 
-extern "C" int bw_tree_fill(bw_tree* tree, const char* path, zs_error* err)
+extern "C" int bw_tree_fill(bw_tree* tree, const char* path, bw_error* err)
 {
-    return guarded(err, [&] { tree->skeleton->fill(path); return (int)ZS_OK; });
+    return guarded(err, [&] { tree->skeleton->fill(path); return (int)BW_OK; });
 }
 
-extern "C" int bw_tree_mentions(bw_tree* tree, const char* path, const char* const* names, int count, int* found, zs_error* err)
+extern "C" int bw_tree_mentions(bw_tree* tree, const char* path, const char* const* names, int count, int* found, bw_error* err)
 {
     return guarded(err, [&] {
         *found = tree->skeleton->mentions(path, std::vector<std::string>(names, names + count));
-        return (int)ZS_OK;
+        return (int)BW_OK;
     });
 }
 
+extern "C" void bw_free(void* p) { free(p); }
+
 extern "C" void bw_tree_free(bw_tree* tree) { delete tree; }
 
-extern "C" int bw_sign(bw_tree* tree, const bw_identity* identity, const bw_request* r, bw_signed** out, zs_error* err)
+extern "C" int bw_sign(bw_tree* tree, const bw_identity* identity, const bw_request* r, bw_signed** out, bw_error* err)
 {
     return guarded(err, [&] {
         auto last = std::chrono::steady_clock::now();
@@ -193,7 +190,7 @@ extern "C" int bw_sign(bw_tree* tree, const bw_identity* identity, const bw_requ
         q.edits = tree->skeleton->edits();
         for (int i = 0; i < r->gone_count; i++) {
             if (!plain(r->gone[i])) throw Unsupported("has an unusual path", r->gone[i]);
-            // Something put back where a folder was deleted would bring back the parts of it the tree never had.
+            // The tree doesn't have everything. Putting a folder back would bring back files it never showed you.
             const std::string path = app + "/" + r->gone[i], inside = path + "/";
             auto under = [&](const std::string& p) { return p == path || !p.compare(0, inside.size(), inside); };
             for (auto& f : q.edits.files) if (under(f.first)) throw Unsupported("was removed and added again", path);
@@ -202,11 +199,10 @@ extern "C" int bw_sign(bw_tree* tree, const bw_identity* identity, const bw_requ
         }
         for (int i = 0; i < r->remove_count; i++) {
             if (!plain(r->remove[i])) throw Unsupported("has an unusual path", r->remove[i]);
-            // The classic path removes folders only.
             if (a->source->byPath.count(app + "/" + r->remove[i])) throw Unsupported("is to be removed but isn't a folder", app + "/" + r->remove[i]);
             q.edits.removed.insert(app + "/" + r->remove[i]);
         }
-        // An edited file that is removed after all.
+        // Edited and then removed after all.
         auto removed = [&](const std::string& p) {
             for (size_t at = p.size(); at != std::string::npos && at; at = p.rfind('/', at - 1)) if (q.edits.removed.count(p.substr(0, at))) return true;
             return false;
@@ -215,7 +211,7 @@ extern "C" int bw_sign(bw_tree* tree, const bw_identity* identity, const bw_requ
         for (auto it = q.edits.folders.begin(); it != q.edits.folders.end();) it = removed(*it) ? q.edits.folders.erase(it) : std::next(it);
         for (int i = 0; i < r->entitlement_count; i++) q.entitlements[r->entitlement_bundles[i]] = r->entitlement_xml[i];
         a->entitlements = q.entitlements;
-        a->profile = q.identity->asset.m_strProvData;
+        a->profile = q.identity->profile;
         q.identity->refreshAfter(r->reuse_seconds);
         a->changes = lap();
         a->signing.reset(new Signing(*a->source, std::move(q)));
@@ -228,7 +224,7 @@ extern "C" int bw_sign(bw_tree* tree, const bw_identity* identity, const bw_requ
         a->signing->start();
         a->start = lap();
         *out = a.release();
-        return (int)ZS_OK;
+        return (int)BW_OK;
     });
 }
 
@@ -247,27 +243,27 @@ extern "C" int bw_sealed(const bw_signed* app) { return (int)app->signing->bundl
 
 extern "C" uint64_t bw_last_part(const bw_signed* app) { return app->ipa->lastPart(); }
 
-extern "C" int bw_read(bw_signed* app, uint64_t offset, void* to, size_t count, zs_error* err)
+extern "C" int bw_read(bw_signed* app, uint64_t offset, void* to, size_t count, bw_error* err)
 {
-    return guarded(err, [&] { app->ipa->read(offset, (uint8_t*)to, count); return (int)ZS_OK; });
+    return guarded(err, [&] { app->ipa->read(offset, (uint8_t*)to, count); return (int)BW_OK; });
 }
 
-extern "C" int bw_finish(bw_signed* app, zs_error* err)
+extern "C" int bw_finish(bw_signed* app, bw_error* err)
 {
-    return guarded(err, [&] { app->signing->wait(); return (int)ZS_OK; });
+    return guarded(err, [&] { app->signing->wait(); return (int)BW_OK; });
 }
 
-extern "C" int bw_write(bw_signed* app, const char* path, zs_error* err)
+extern "C" int bw_write(bw_signed* app, const char* path, bw_error* err)
 {
     return guarded(err, [&] {
-        if (app->ipa->write(path)) return (int)ZS_OK;
+        if (app->ipa->write(path)) return (int)BW_OK;
         const int e = errno;
         explain(err, std::string("Couldn't write the signed app: ") + strerror(e));
-        return e == ENOSPC || e == EDQUOT ? (int)ZS_ERR_NOSPACE : (int)ZS_ERR_ZIP;
+        return e == ENOSPC || e == EDQUOT ? (int)BW_NO_SPACE : (int)BW_WRITE_FAILED;
     });
 }
 
-extern "C" int bw_check(bw_signed* app, int* machs, int* sealed, int* bundles, zs_error* err)
+extern "C" int bw_check(bw_signed* app, int* machs, int* sealed, int* bundles, bw_error* err)
 {
     return guarded(err, [&] {
         app->signing->wait();
@@ -281,7 +277,7 @@ extern "C" int bw_check(bw_signed* app, int* machs, int* sealed, int* bundles, z
         if (machs) *machs = (int)r.machs;
         if (sealed) *sealed = (int)r.sealed;
         if (bundles) *bundles = (int)r.bundles;
-        if (r.ok) return (int)ZS_OK;
+        if (r.ok) return (int)BW_OK;
         explain(err, r.reason, r.file);
         return (int)BW_CHECK_FAILED;
     });

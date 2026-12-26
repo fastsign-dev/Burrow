@@ -1,108 +1,121 @@
-// Burrow, FastSign's own signer: signs an IPA without unpacking it. Hashing starts when the IPA is
-// opened and needs no certificate, so by the time someone taps Install only the plan and the signatures are left, and
-// the signed IPA can be served while they are being made.
-// Anything unusual about an IPA is BW_UNSUPPORTED: the classic path (zsign_api.h) then handles it. Unlike that one,
-// everything here may be used from several threads at once.
+// Burrow signs an IPA without unpacking it.
+//
+//   bw_identity_load    certificate and profile
+//   bw_open             the IPA. It starts hashing right away, so open it as early as you can
+//   bw_tree_make        a small fake of the unpacked app, for you to edit
+//   bw_sign             the signed app. You can read it at once
+//   bw_write, bw_read   to a file, or from anywhere in it
+//
+// tools/burrow_sign.cpp does all of this. Everything can be called from any thread.
+//
+// https://github.com/fastsign-dev/Burrow, AGPL-3.0
 
 #ifndef BURROW_H
 #define BURROW_H
 
-#include "zsign_api.h"
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 enum {
-    BW_UNSUPPORTED = 100,    // leave this one to the classic path; reason and file say why
-    BW_CHECK_FAILED = 101,   // the signed IPA didn't pass bw_check
-    BW_DAMAGED = 102,        // the IPA itself is broken: its contents don't match their checksums, or don't unpack
+    BW_OK = 0,
+    BW_BAD_IDENTITY = 1,     // the certificate or profile can't be used
+    BW_NO_SPACE = 2,         // the disk is full
+    BW_WRITE_FAILED = 3,
+    BW_UNSUPPORTED = 100,    // it doesn't do this one, reason and file say why
+    BW_CHECK_FAILED = 101,   // bw_check found something
+    BW_DAMAGED = 102,        // the IPA is broken
 };
+
+/// `file` is the one it's about, or empty.
+typedef struct bw_error {
+    char reason[512];
+    char file[1024];
+} bw_error;
 
 typedef struct bw_identity bw_identity;
 typedef struct bw_source bw_source;
 typedef struct bw_tree bw_tree;
 typedef struct bw_signed bw_signed;
 
-/// Loads the certificate and profile. Keep it: loading is the slow part of signing a small app.
-int bw_identity_load(const char *p12_path, const char *password, const char *profile_path, bw_identity **out, zs_error *err);
+/// Keep this around. For a small app, loading it takes longer than signing.
+int bw_identity_load(const char *p12_path, const char *password, const char *profile_path, bw_identity **out, bw_error *err);
 void bw_identity_free(bw_identity *identity);
 
-/// Opens an IPA and starts hashing it in the background. `identity` is optional and only makes the guesses about the
-/// signed files better. The file must stay unchanged while it is open; it may be deleted.
-int bw_open(const char *ipa_path, const bw_identity *identity, bw_source **out, zs_error *err);
-/// Stops hashing. Trees and signed apps made from the source keep it alive.
+/// Opens an IPA and starts hashing it in the background. `identity` can be NULL, but it makes for better guesses. Don't
+/// change the file while it's open. Deleting it is fine.
+int bw_open(const char *ipa_path, const bw_identity *identity, bw_source **out, bw_error *err);
+/// Trees and signed apps made from it still work after this.
 void bw_close(bw_source *source);
-/// Bytes hashed so far and in all.
+/// Bytes hashed so far, and how many there are.
 void bw_progress(const bw_source *source, uint64_t *done, uint64_t *total);
-/// Seconds from opening to the last file hashed so far.
+/// Seconds from opening it to the latest hash.
 double bw_hash_seconds(const bw_source *source);
-/// The file that took longest from its first byte to its last hash, which hashing can't be quicker than: how long, and
-/// how big it is.
+/// Seconds the slowest file took, and its size.
 double bw_longest_file(const bw_source *source, uint64_t *size);
-/// Bytes of code that had to be read a second time, because they are signed behind a header nobody had expected.
+/// Bytes it had to hash twice because it guessed a header wrong.
 uint64_t bw_read_again(const bw_source *source);
-/// What the app takes on disk once it is unpacked, in 4 KB blocks.
+/// Bytes the app takes up when it's installed.
 uint64_t bw_unpacked(const bw_source *source);
-/// Blocks until everything is hashed. BW_DAMAGED when the IPA is.
-int bw_wait(bw_source *source, zs_error *err);
-/// Every path with a byte outside ASCII, each ended by a NUL. Free with zs_free.
+/// Waits until it's all hashed.
+int bw_wait(bw_source *source, bw_error *err);
+/// Every path that isn't plain ASCII, with a NUL after each. For bw_free.
 char *bw_odd_names(const bw_source *source, size_t *length);
+void bw_free(void *p);
 
-/// Writes a small stand-in for the unpacked app into `folder` (which gets Payload/X.app): folders, symlinks,
-/// Info.plists, name strings, and Mach-Os with a real header and a hole for their code. Edit it like the real thing.
-int bw_tree_make(bw_source *source, const char *folder, bw_tree **out, zs_error *err);
-/// Puts a Mach-O's old signature (its entitlements) into the stand-in. `path` is relative to `folder`. Waits until
-/// the file is hashed. Anything that isn't one of its Mach-Os is ignored.
-int bw_tree_fill(bw_tree *tree, const char *path, zs_error *err);
-/// Whether the IPA's own file at `path` (relative to `folder`) has any of `names` in it: the stand-in has a hole where
-/// most of a Mach-O is. Not found when the file isn't one of the IPA's.
-int bw_tree_mentions(bw_tree *tree, const char *path, const char *const *names, int count, int *found, zs_error *err);
+/// Makes a small fake of the unpacked app in `folder`: folders, links, Info.plists, names, and Mach-Os with a real header
+/// and no code. Edit it like the real thing.
+int bw_tree_make(bw_source *source, const char *folder, bw_tree **out, bw_error *err);
+/// Adds a Mach-O's old signature, in case you want its entitlements. Waits for it to be hashed.
+int bw_tree_fill(bw_tree *tree, const char *path, bw_error *err);
+/// Whether the real file has any of `names` in it. You can't search the fake one, most of it is missing.
+int bw_tree_mentions(bw_tree *tree, const char *path, const char *const *names, int count, int *found, bw_error *err);
 void bw_tree_free(bw_tree *tree);
 
 typedef struct bw_request {
-    const char *const *entitlement_bundles;   // bundle paths relative to the app ("/" = the app)
-    const char *const *entitlement_xml;       // the entitlements plist of each
+    const char *const *entitlement_bundles;   // bundle paths inside the app, "/" is the app itself
+    const char *const *entitlement_xml;       // a plist for each
     int entitlement_count;
-    const char *const *remove;                // files and folders to leave out, relative to the app
+    const char *const *remove;                // folders to leave out, like "PlugIns"
     int remove_count;
-    const char *const *gone;                  // what was deleted from the tree while it was edited, relative to the app
+    const char *const *gone;                  // what you deleted from the tree
     int gone_count;
-    double reuse_seconds;                     // signatures up to this old are reused; 0 = sign everything afresh
-    int keep_slack;                           // tests only: leave old signature bytes behind, as zsign does
+    double reuse_seconds;                     // reuse signatures up to this old, 0 for none
+    int keep_slack;                           // for tests: leave bits of old signatures behind, like zsign
 } bw_request;
 
-/// Plans the signed app from the tree as it is now and starts signing. Its size is known when this returns.
-int bw_sign(bw_tree *tree, const bw_identity *identity, const bw_request *request, bw_signed **out, zs_error *err);
-/// Stops whatever is still running and waits for it. Nothing may be reading or checking any more.
+/// Starts signing. You know the size once this returns.
+int bw_sign(bw_tree *tree, const bw_identity *identity, const bw_request *request, bw_signed **out, bw_error *err);
+/// Finish all reads and checks first.
 void bw_signed_free(bw_signed *app);
 uint64_t bw_size(const bw_signed *app);
-/// Where bw_sign's time went, in ms: reading the tree back, laying out the signed app, starting to sign.
+/// What bw_sign spent its time on, in ms.
 void bw_plan_times(const bw_signed *app, double *changes, double *layout, double *start);
-/// How many files the app's own seal lists. That is every file in it once, except its main executable and the few iOS
-/// leaves out; the seals of what is nested list some of them again.
+/// Files in the app's own seal, so more or less all of them.
 int bw_sealed(const bw_signed *app);
-/// Where the parts that hold the seal and the main executable start; everything the app can't run without is behind it.
+/// Where the seal and the main executable start. If you serve the app while checking it, hold back everything from here.
 uint64_t bw_last_part(const bw_signed *app);
-/// Fills the whole range, waiting for parts that aren't signed yet.
-int bw_read(bw_signed *app, uint64_t offset, void *to, size_t count, zs_error *err);
-/// Blocks until everything is signed.
-int bw_finish(bw_signed *app, zs_error *err);
-/// Writes the signed IPA to a file.
-int bw_write(bw_signed *app, const char *path, zs_error *err);
-/// Checks the finished IPA from its bytes, with code of its own: zip structure and checksums, every page hash, CMS
-/// signature and seal, the planned entitlements and the profile. BW_CHECK_FAILED when anything is off.
-int bw_check(bw_signed *app, int *machs, int *sealed, int *bundles, zs_error *err);
-/// Stops signing and makes a running bw_check return early. Reads of what isn't finished fail.
+/// Waits for anything that isn't signed yet.
+int bw_read(bw_signed *app, uint64_t offset, void *to, size_t count, bw_error *err);
+/// Waits until it's all signed.
+int bw_finish(bw_signed *app, bw_error *err);
+int bw_write(bw_signed *app, const char *path, bw_error *err);
+/// Goes over the finished IPA from scratch: the zip, every hash, every signature, every seal, the entitlements and the
+/// profile. Counts what it checked.
+int bw_check(bw_signed *app, int *machs, int *sealed, int *bundles, bw_error *err);
+/// Stops signing and checking.
 void bw_cancel(bw_signed *app);
-/// A bundle's CodeResources, once everything is signed.
+/// A bundle's CodeResources, once it's all signed.
 const char *bw_seal(const bw_signed *app, int bundle, size_t *length);
 
-/// What signing took each bundle to be, to compare with how iOS's own plist reader sees it.
+/// What it signed each bundle as. On Apple's systems you can compare it with what their plist reader says.
 typedef struct bw_bundle {
-    const char *path;                         // relative to the app ("/" = the app)
+    const char *path;                         // "/" is the app
     const char *identifier;
-    const char *executable;                   // the file it resolved to, relative to the app
+    const char *executable;                   // inside the app
 } bw_bundle;
 int bw_bundle_count(const bw_signed *app);
 bw_bundle bw_bundle_at(const bw_signed *app, int index);

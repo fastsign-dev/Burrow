@@ -26,8 +26,8 @@ size_t extraLength(uint64_t packed, uint64_t size, uint64_t start)
 
 Ipa::Ipa(Signing& s) : s_(s)
 {
-    // Folders first, then what is ready from the start, then files in the order they get signed, so a download that
-    // begins right away rarely has to wait.
+    // Whatever's ready goes first, then files in the order they get signed. A download that starts right away hardly
+    // ever has to wait.
     std::vector<int> late;
     auto add = [&](int i) {
         const Node& n = s_.nodes[(size_t)i];
@@ -56,7 +56,7 @@ Ipa::Ipa(Signing& s) : s_(s)
     }
     std::sort(plain.begin(), plain.end(), [&](int a, int b) {
         const Entry *x = s_.nodes[(size_t)a].entry, *y = s_.nodes[(size_t)b].entry;
-        // In the order they sit in the source file, new files last: where those are in memory says nothing.
+        // In the order of the original, new files last.
         if (!x->owned != !y->owned) return !x->owned;
         return x->owned || x->data == y->data ? a < b : x->data < y->data;
     });
@@ -205,7 +205,7 @@ bool Ipa::write(const std::string& path)
     std::atomic<int> failed{0};
     std::mutex lock;
     std::unique_ptr<Unsupported> bad;
-    // On threads of its own: these reads wait for work on the pool.
+    // Not on the pool, because these wait for the pool.
     auto work = [&] {
         std::vector<uint8_t> b((size_t)step);
         for (uint64_t at; !failed && (at = next.fetch_add(step)) < size_;) {

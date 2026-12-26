@@ -1,4 +1,5 @@
 #include "source.h"
+#include "bytes.h"
 #include <algorithm>
 #include <cstring>
 #include <deque>
@@ -12,29 +13,24 @@ namespace burrow {
 
 namespace {
 
-inline uint16_t le16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
-inline uint32_t le32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
-inline uint64_t le64(const uint8_t* p) { return le32(p) | (uint64_t)le32(p + 4) << 32; }
-inline uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
-
 constexpr size_t kWindow = Inflate::kWindow, kSlack = Inflate::kSlack;
 constexpr size_t kChunk = 512 << 10;            // a multiple of the page size
 constexpr size_t kChunksPerCheckpoint = 4;
 constexpr int kMostChunks = 10, kFewChunks = 6; // per entry, in memory at once
-constexpr uint64_t kPadScan = 64 << 10;         // how far behind the load commands an edit may reach (MachOEdit)
+constexpr uint64_t kPadScan = 64 << 10;         // how far past the load commands an edit can go
 constexpr size_t kMostTail = 64 << 20;
-constexpr uint64_t kMostKept = 128 << 20;       // headers, page hashes and old signatures of all code: room for 10 GB of it
+constexpr uint64_t kMostKept = 128 << 20;       // for headers, page hashes and old signatures. Enough for 10 GB of code
 constexpr uint64_t kMostUnpacked = 64ull << 30;
 
 } // namespace
 
 bool namesNoExecutable(const std::string& plist)
 {
-    // A NUL means UTF-16 or 32, where the search would miss the name.
+    // A NUL means UTF-16 or 32, and find() would miss it.
     return !plist.empty() && plist.find('\0') == std::string::npos && plist.find("CFBundleExecutable") == std::string::npos;
 }
 
-// ---- Mach-O headers -----------------------------------------------------------------------------------------------
+// Mach-O headers
 
 size_t headBytes(const std::string& head, uint64_t sliceLength)
 {
@@ -63,7 +59,7 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
     h.codeLength = (sliceLength + 15) / 16 * 16;
     h.firstData = UINT64_MAX;
     auto note = [&](uint32_t off, uint32_t size) { if (off && size && off < h.firstData) h.firstData = off; };
-    uint64_t used = 0;   // where the last thing the header points at ends, the signature aside
+    uint64_t used = 0;   // end of the last thing the header points at, not counting the signature
     auto uses = [&](uint32_t off, uint64_t size) { if (off && size) used = std::max(used, off + size); };
     size_t at = h.headerSize();
     for (uint32_t i = 0; i < h.ncmds; i++) {
@@ -117,17 +113,17 @@ MachHead parseHead(const std::string& head, uint64_t sliceLength)
     }
     if (at != end) throw Unsupported("its load commands don't add up to their size");
     if (h.codeLength < end) throw Unsupported("its code signature starts inside its header");
-    // A new signature would overwrite it.
+    // The new signature would overwrite something.
     if (h.hasSignature && used > h.codeLength) throw Unsupported("its code signature starts before its data ends");
     return h;
 }
 
-// ---- Reader -------------------------------------------------------------------------------------------------------
+// Reader
 
 Reader::Reader(const Entry& e, const Checkpoint* from) : e_(e)
 {
     if (e.method == 0) return;
-    // A first small helping: most readers want the start of a file only.
+    // Start small, most of the time we only want the first few bytes.
     room_ = from ? kChunk : 1024;
     buf_.resize(kWindow + room_ + kSlack);
     if (from) {
@@ -192,11 +188,10 @@ void Reader::skip(uint64_t to)
     }
 }
 
-// ---- What a file is -----------------------------------------------------------------------------------------------
+// What a file is
 
 static bool inDebugSymbols(const std::string& path)
 {
-    // Folders below Payload/X.app only, whole components, any case.
     size_t start = 0;
     for (int depth = 0;; depth++) {
         size_t slash = path.find('/', start);
@@ -208,7 +203,7 @@ static bool inDebugSymbols(const std::string& path)
 
 void Source::sniff(Entry& e, std::atomic<uint64_t>* budget)
 {
-    // Kept for as long as the app is open, and sized by what the file claims before any of it is unpacked.
+    // The sizes come from the file, so don't trust them too far.
     auto charge = [&](uint64_t n) {
         if (budget && budget->fetch_add(n) + n > kMostKept) throw Unsupported("has an unusual amount of code", e.path);
     };
@@ -227,7 +222,7 @@ void Source::sniff(Entry& e, std::atomic<uint64_t>* budget)
     if (le == 0xcafebabe) throw Unsupported("is a byte-swapped fat file", e.path);
     if (e.size > UINT32_MAX) throw Unsupported("is larger than 4 GB", e.path);
 
-    // Object files and code for another processor (a GPU's) have the same header, and no process loads them.
+    // Object files and GPU code have the same header, but nothing loads them.
     auto loadable = [](const std::string& head) {
         const uint32_t family = le32((const uint8_t*)head.data() + 4) & 0xffffff, kind = le32((const uint8_t*)head.data() + 12);
         return kind != 1 && (family == 7 || family == 12);
@@ -278,7 +273,7 @@ void Source::sniff(Entry& e, std::atomic<uint64_t>* budget)
             }
             readSlice(r, mach->slices[0], std::move(start));
         } else {
-            // A CA FE BA BE file whose header doesn't hold up (a Java class) is an ordinary resource.
+            // Java classes start with CA FE BA BE too.
             if (e.size < 8) return;
             uint8_t c[4];
             r.read(c, 4);
@@ -350,9 +345,9 @@ static bool validUTF8(const std::string& s)
     return true;
 }
 
-// ---- The archive --------------------------------------------------------------------------------------------------
+// The archive
 
-// What FastSign always leaves out (BurrowSigner.watch). Their code is large, for processors no iPhone has.
+// Big, and no use on an iPhone.
 static bool inWatchApp(const std::string& path)
 {
     const size_t app = path.find('/', 8);
@@ -378,7 +373,7 @@ std::unique_ptr<Source> Source::open(const std::string& path, Predict predict)
     }
     std::vector<std::unique_ptr<Unsupported>> bad(s->entries.size());
     std::atomic<uint64_t> budget{0};
-    // In blocks: most entries take microseconds.
+    // In blocks, since most files take microseconds.
     const size_t block = 32, blocks = (s->entries.size() + block - 1) / block;
     s->pool.each(blocks, [&](size_t b) {
         for (size_t i = b * block; i < std::min(s->entries.size(), (b + 1) * block); i++) {
@@ -503,7 +498,7 @@ void Source::index(const std::string& path)
         }
         const uint64_t data = local + 30 + nameLen + le16(l + 28);
         if (data > offset || e->packed > offset - data) throw Unsupported("runs past the end of the archive", name);
-        // Deflate packs 1032 to 1 at most, and no two files share their bytes. A bomb claims more.
+        // Deflate can't do better than 1032 to 1. More than that is a zip bomb.
         if (!folder && method == 8 && e->size / 1032 > e->packed) throw Unsupported("claims to unpack to more than it can", name);
         totalPacked += e->packed;
         totalSize += e->size;
@@ -525,12 +520,11 @@ void Source::index(const std::string& path)
                 }
                 if (!validUTF8(e->link) || e->link.find_first_of("\n\r\t") != std::string::npos) throw Unsupported("is a symlink with an unusual target", name);
             } else if ((mode & S_IFMT) && (mode & S_IFMT) != S_IFREG) {
-                // Written as a regular file by the classic pipeline too, but too odd to guess about.
                 throw Unsupported("has an unusual file type", name);
             }
             auto same = byPath.emplace(name, e.get());
             if (!same.second) {
-                // The same file again is harmless. Two different ones aren't: which is right depends on who unpacks it.
+                // The same file twice is fine. Two different ones with one name isn't.
                 const Entry& first = *same.first->second;
                 if (first.crc != e->crc || first.size != e->size || first.type != e->type) throw Unsupported("is in the archive twice", name);
                 continue;
@@ -541,7 +535,6 @@ void Source::index(const std::string& path)
     }
     if (at != dirEnd) throw Unsupported("its zip directory is damaged");
 
-    // A path can't be both a file and a folder, and nothing may sit behind a symlink.
     for (auto& e : entries) {
         for (size_t slash = e->path.find('/'); slash != std::string::npos; slash = e->path.find('/', slash + 1)) {
             if (byPath.count(e->path.substr(0, slash))) throw Unsupported("sits inside a file", e->path);
@@ -569,7 +562,7 @@ Source::~Source()
 {
     cancel_ = true;
     {
-        // Jobs hold references into this object; wait for the ones in flight.
+        // Running jobs still point at us.
         std::unique_lock<std::mutex> g(lock_);
         changed_.wait(g, [&] { return unfinished_.load() == 0; });
     }
@@ -577,7 +570,7 @@ Source::~Source()
     if (map_) munmap((void*)map_, (size_t)fileSize);
 }
 
-// ---- Hashing ------------------------------------------------------------------------------------------------------
+// Hashing
 
 struct Source::Job : std::enable_shared_from_this<Job> {
     struct Chunk {
@@ -586,12 +579,12 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         const uint8_t* p = nullptr;
         size_t n = 0;
         uint64_t offset = 0;
-        // The last chunk's release can end the job, and with it the source.
+        // Careful, this can be what ends the job, and the source with it.
         ~Chunk() { if (memory) job->s.buffers_.put(std::move(memory)); job->released(); }
     };
     typedef std::shared_ptr<Chunk> ChunkRef;
 
-    // Work that must see the chunks in order, one at a time.
+    // For work that needs the chunks in order.
     struct Strand {
         std::mutex lock;
         std::deque<ChunkRef> queue;
@@ -605,11 +598,11 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     Inflate inflate;
     uint64_t produced = 0;
     size_t chunks = 0;
-    std::vector<uint8_t> carry;     // up to 32 KB of history, then bytes decoded past the last chunk
+    std::vector<uint8_t> carry;     // 32 KB of history, then whatever was unpacked past the last chunk
     size_t carryHistory = 0;
     uint32_t crc = 0;
     struct Edge { uint64_t at; Slice* slice; bool end; uint32_t crc; };
-    std::vector<Edge> edges;        // where the unchanged code of each slice starts and ends, in file order
+    std::vector<Edge> edges;        // where each slice's code starts and ends, in file order
     size_t passed = 0;              // edges `crc` has reached
     Digests whole;
     std::vector<std::unique_ptr<Strand>> strands;
@@ -617,13 +610,13 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     std::mutex lock;
     int live = 0;
     bool paused = false, produceDone = false, over = false;
-    std::atomic<bool> stopped{false};    // failed for a reason that isn't the file's
+    std::atomic<bool> stopped{false};    // failed, but not because of the file
     std::string error;
 
     Job(Source& s, Entry& e) : s(s), e(e), priority(priorityOf(e)) {}
 
-    // Planning waits for what the app and its extensions were allowed to do, which sits at the end of their executables.
-    // Those are often the smallest code there is, so by size alone they would come after everything that isn't waited for.
+    // Planning needs the old entitlements, which are at the end of the app's and extensions' own executables. Those are
+    // often the smallest files, so they'd come last if we went by size.
     static uint64_t priorityOf(const Entry& e)
     {
         if (leftOut(e.path)) return 0;
@@ -631,7 +624,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         const bool program = std::any_of(e.mach->slices.begin(), e.mach->slices.end(), [](const Slice& s) { return s.info.filetype == 2; });
         return (program ? 3ull << 48 : 1ull << 48) + e.size;
     }
-    // Made only when its turn comes: a decoder is 14 KB, and big apps have 20,000 files.
+    // Not made until it's needed. It's 14 KB, and some apps have 20,000 files.
     static void queue(Source& s, Entry& e)
     {
         s.pool.add(priorityOf(e), [&s, &e] {
@@ -641,14 +634,14 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         });
     }
 
-    // Parts FastSign never signs along: hashed last, in case they are kept after all.
+    // Usually left out, so do these last.
     static bool leftOut(const std::string& path)
     {
         const size_t app = path.find('/', 8);
         return app != std::string::npos && !path.compare(app + 1, 9, "AppClips/");
     }
 
-    // Nothing may leave a pool thread. What can throw here is running out of memory.
+    // An exception in a pool thread would take the app down. This can only be running out of memory.
     template <class F> void guarded(F f)
     {
         try { f(); }
@@ -659,7 +652,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     {
         std::vector<std::string> heads;
         if (e.mach && e.mach->simple()) {
-            // No seal lists the app's own executable, so it needs no hash of its own.
+            // No seal lists the app's own executable, so don't hash it.
             const bool own = e.mach->slices[0].info.filetype == 2 && std::count(e.path.begin(), e.path.end(), '/') == 2;
             if (s.predict_ && !own) heads = s.predict_(e);
         }
@@ -711,7 +704,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         strands.back()->run = std::move(f);
     }
 
-    // Everything for a file that fits one chunk, on this thread.
+    // Small enough for one chunk, so just do it here.
     void small()
     {
         const uint8_t* p = e.data;
@@ -736,20 +729,20 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         done("");
     }
 
-    // The end of a file that had no chunks.
+    // An empty file.
     void done(const std::string& why)
     {
         { std::lock_guard<std::mutex> g(lock); over = true; }
         end(why);
     }
 
-    // Page hashes and the old signature, for whatever part of the slices this chunk covers.
+    // Page hashes, and a copy of the old signature.
     void code(const uint8_t* p, uint64_t at, size_t n)
     {
         for (Slice& sl : e.mach->slices) {
             const uint64_t from = std::max(at, sl.offset + sl.bodyEnd), to = std::min(at + n, sl.offset + sl.length);
             if (from < to) memcpy(&sl.tail[(size_t)(from - sl.offset - sl.bodyEnd)], p + (from - at), (size_t)(to - from));
-            if (sl.offset % kPage) continue;    // hashed at the end: its pages straddle chunks
+            if (sl.offset % kPage) continue;    // done at the end, its pages cross chunks
             uint64_t a = std::max(at, sl.offset + sl.head.size()), b = std::min(at + n, sl.offset + sl.bodyEnd);
             if (sl.head.size() % kPage || a >= b) continue;
             const size_t first = (size_t)((a - sl.offset) / kPage), full = (size_t)((b - a) / kPage);
@@ -758,7 +751,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         }
     }
 
-    // The final partial page. An unsigned file's code is padded with zeros to 16 bytes.
+    // The last page is usually a partial one. Unsigned code is padded to 16 bytes.
     static void lastPage(Slice& sl, const uint8_t* p, size_t n)
     {
         uint8_t page[kPage] = {0};
@@ -767,7 +760,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         SHA256(page, length, &sl.pages[sl.pages.size() - 32]);
     }
 
-    // The checksum of the whole file, noted on the way at every edge.
+    // Checksum of the whole file. We note what it is at every edge.
     void checksum(const uint8_t* p, uint64_t at, size_t n)
     {
         const uint64_t end = at + n;
@@ -781,7 +774,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         crc = crc32(crc, p, (size_t)(end - at));
     }
 
-    // With the checksum of A and of A followed by B, that of B: moving A's behind B's length and taking it out again.
+    // We have the CRC of A and of A+B, and want the one of B.
     void bodyCrcs()
     {
         for (size_t i = 0; i < edges.size(); i++) {
@@ -803,7 +796,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         return c;
     }
 
-    // Decodes the next chunk. Empty string on success.
+    // Unpacks the next chunk. Returns what went wrong, or "".
     std::string decode(Chunk& c, bool last)
     {
         if (e.method == 0) { c.p = e.data + c.offset; return ""; }
@@ -910,7 +903,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
     void end(std::string why)
     {
         if (why.empty() && crc != e.crc) why = "its contents don't match their checksum";
-        // Everything found here was in the file as it came, but for running out of memory or being told to stop.
+        // It's the file's fault, unless we ran out of memory or were told to stop.
         e.damaged = !why.empty() && !stopped;
         if (why.empty() && e.mach) {
             bodyCrcs();
@@ -923,7 +916,7 @@ struct Source::Job : std::enable_shared_from_this<Job> {
         s.finished(e, why.empty() ? Entry::READY : Entry::FAILED, why);
     }
 
-    // A slice that doesn't start on a page boundary of the file.
+    // For slices that don't start on a page boundary.
     void oddSlice(Slice& sl)
     {
         Reader r(e);
@@ -946,7 +939,7 @@ void Source::finished(Entry& e, int state, std::string error)
         if (it != waiters_.end()) { calls = std::move(it->second); waiters_.erase(it); }
     }
     for (Waiter& w : calls) w.call();
-    // Notified under the lock: the destructor may run as soon as it sees the count reach zero.
+    // Keep the lock while notifying. The destructor can run as soon as this hits zero.
     std::lock_guard<std::mutex> g(lock_);
     if (!e.owned && !cancel_) {
         const auto now = std::chrono::steady_clock::now();
@@ -1077,7 +1070,7 @@ Digests Source::digestFor(Entry& e, const std::string& head)
     return d;
 }
 
-// ---- Random access ------------------------------------------------------------------------------------------------
+// Random access
 
 void Source::decode(Entry& e, size_t i, Segment& out)
 {
@@ -1120,7 +1113,7 @@ std::shared_ptr<Source::Segment> Source::segment(Entry& e, size_t i, bool ahead)
     if (ahead) {
         unfinished_++;
         Entry* p = &e;
-        // Claimed only once it runs, so a reader that gets there first decodes it instead of waiting in the queue.
+        // Claimed when it runs, not when it's queued, so a reader that gets there first can just do it.
         pool.add(1ull << 62, [this, p, i, seg] {
             bool mine;
             { std::lock_guard<std::mutex> g(segmentLock_); mine = !seg->claimed && !cancel_; if (mine) seg->claimed = true; }

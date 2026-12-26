@@ -1,5 +1,5 @@
-// The signed IPA as a readable range of bytes. Its size and layout are known as soon as signing is planned; reading a
-// part that isn't signed yet waits for it. Files that didn't change keep their compressed bytes from the original.
+// The signed IPA, readable from anywhere, without there being a file. If you read a part that isn't signed yet, it waits.
+// Files that didn't change are copied from the original, still compressed.
 #pragma once
 #include "sign.h"
 
@@ -9,12 +9,11 @@ class Ipa {
 public:
     explicit Ipa(Signing& signing);
     uint64_t size() const { return size_; }
-    // Where the app's own seal and executable start. They come last, so nothing in front of them makes a whole app.
+    // Where the app's own seal and executable start. They're last on purpose: without them it isn't an app yet.
     uint64_t lastPart() const { return lastPart_; }
-    // Fills all of [offset, offset + n). Throws Unsupported when signing failed. `ahead`: the reader goes on from here,
-    // so code behind it is unpacked in the meantime.
+    // Throws if signing failed. `ahead` means you'll read on from here, so it starts unpacking what's next.
     void read(uint64_t offset, uint8_t* to, size_t n, bool ahead = true);
-    // Writes the whole IPA to a file, in parallel. False with errno set when a write fails.
+    // False if it can't, with errno set.
     bool write(const std::string& path);
 
 private:

@@ -1,9 +1,9 @@
 #include "sign.h"
-#include "../ZSign/upstream/common/common.h"
-#include "../ZSign/upstream/common/json.h"
-#include "../ZSign/upstream/common/mach-o.h"
-#include "../ZSign/upstream/signing.h"
+#include "blobs.h"
+#include "bytes.h"
+#include "plist.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
 
@@ -12,10 +12,6 @@ namespace burrow {
 namespace {
 
 constexpr uint64_t kSignPriority = 1ull << 61;
-
-inline uint32_t le32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
-inline void put32(std::string& s, size_t at, uint32_t v) { for (int i = 0; i < 4; i++) s[at + i] = (char)(v >> (8 * i)); }
-inline void be32(std::string& s, uint32_t v) { for (int i = 3; i >= 0; i--) s += (char)(v >> (8 * i)); }
 
 bool endsWith(const std::string& s, const char* suffix)
 {
@@ -29,30 +25,11 @@ bool isUnder(const std::string& p, const std::string& folder)
     return p.size() > folder.size() && p[folder.size()] == '/' && !p.compare(0, folder.size(), folder);
 }
 
-std::string sha256(const std::string& s)
-{
-    std::string h(32, 0);
-    SHA256((const uint8_t*)s.data(), s.size(), (uint8_t*)&h[0]);
-    return h;
-}
-
-void base64(const uint8_t* p, size_t n, char* to)
-{
-    static const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (size_t i = 0; i < n; i += 3) {
-        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
-        *to++ = a[v >> 18];
-        *to++ = a[v >> 12 & 63];
-        *to++ = i + 1 < n ? a[v >> 6 & 63] : '=';
-        *to++ = i + 2 < n ? a[v & 63] : '=';
-    }
-}
-
-// Sizes as the classic signer lays them out: it always adds a whole page, also to what is already aligned.
+// Same sizes as zsign, so the two can be compared. It adds a page even when there's nothing to round up.
 uint64_t pageUp(uint64_t v) { return v + (4096 - v % 4096); }
 uint64_t grownLength(uint64_t code) { return code + pageUp((code / 4096 + 1) * 52) + 32768; }
 
-// The header of a slice whose signature area is resized to end at `newLength`.
+// The header with room for a signature up to `newLength`.
 std::string resized(std::string head, const MachHead& h, uint64_t length, uint64_t newLength)
 {
     if (!h.linkeditCommand) throw Unsupported("no __LINKEDIT segment to hold the code signature");
@@ -83,15 +60,13 @@ std::string cutHead(const Slice& s) { return s.head.substr(0, (size_t)std::min<u
 
 bool hasRoom(const Slice& s, const MachHead& h, uint64_t blob)
 {
-    // iOS reads only as much as the signature command says, so what the file has room for isn't enough. A command that
-    // points past the end of the file must be corrected too.
+    // iOS only reads as much as the load command says, however much room the file really has.
     return h.hasSignature && h.signatureEnd <= s.length && h.codeLength + blob <= h.signatureEnd;
 }
 
 const char* kEmptyEntitlements = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
 
-// The classic plist reader takes UTF-8 without a byte order mark. iOS reads more than that, and the two must agree on
-// what a bundle is.
+// iOS takes more encodings than we do. If we can't read a plist and iOS can, we'd disagree on what's a bundle.
 bool plainPlist(const std::string& s)
 {
     if (s.empty() || !s.compare(0, 8, "bplist00")) return true;
@@ -104,30 +79,12 @@ bool plainPlist(const std::string& s)
     return line.find("encoding") == std::string::npos || line.find("utf-8") != std::string::npos;
 }
 
-// Entitlements the DER encoder has no form for.
-bool encodable(const jvalue& v)
-{
-    if (v.is_array()) { for (size_t i = 0; i < v.size(); i++) if (!encodable(v[(int)i])) return false; return true; }
-    if (v.is_object()) {
-        std::vector<std::string> keys;
-        v.get_keys(keys);
-        for (auto& k : keys) if (!encodable(v[k])) return false;
-        return true;
-    }
-    return v.is_bool() || v.is_int() || v.is_string() || v.is_data();
-}
-
 std::string embeddedIdentifier(const std::string& plist)
 {
-    if (plist.empty()) return "";
-    jvalue jv;
-    jv.read_plist(plist);
-    return jv["CFBundleIdentifier"].as_cstr();
+    Plist p;
+    Plist::parse(plist, p);
+    return p["CFBundleIdentifier"].string();
 }
-
-std::string entitlementsSlot(const std::string& e) { std::string s; ZSign::SlotBuildEntitlements(e, s); return s; }
-std::string derSlot(const std::string& e) { std::string s; ZSign::SlotBuildDerEntitlements(e, s); return s; }
-std::string requirementsSlot(const std::string& id, const std::string& cn) { std::string s; ZSign::SlotBuildRequirements(id, cn, s); return s; }
 
 } // namespace
 
@@ -136,7 +93,7 @@ std::vector<std::string> likelyHeads(const Entry& e, const Identity* identity)
     std::vector<std::string> out;
     const Slice& s = e.mach->slices[0];
     const uint64_t pages = (s.info.codeLength + kPage - 1) / kPage;
-    // The entitlements aren't known yet, so take the smallest and the largest signature it may get.
+    // We don't know the entitlements yet, so try the smallest and the biggest signature it could get.
     const uint64_t least = pages * 32 + (identity ? identity->cmsSize + 300 : 3500), most = pages * 32 + (identity ? identity->cmsSize + 6000 : 20000);
     if (hasRoom(s, s.info, least)) out.push_back(e.mach->fatHead + cutHead(s));
     if (!hasRoom(s, s.info, most)) {
@@ -146,14 +103,13 @@ std::vector<std::string> likelyHeads(const Entry& e, const Identity* identity)
     return out;
 }
 
-// ---- What goes into the signed app --------------------------------------------------------------------------------
+// What goes into the signed app
 
 Signing::Signing(Source& source, Request request) : source_(source), req_(std::move(request)), signer_(req_.identity->stamp())
 {
     source_.newRound();
     for (auto& e : req_.entitlements) {
-        jvalue v;
-        if (!e.second.empty() && (!v.read_plist(e.second) || !v.is_object() || !encodable(v))) throw Unsupported("has entitlements that can't be encoded", e.first);
+        if (!encodable(e.second)) throw Unsupported("has entitlements that can't be encoded", e.first);
     }
     collect();
     findBundles();
@@ -199,7 +155,7 @@ void Signing::collect()
     auto isApp = [](const std::string& p) { return std::count(p.begin(), p.end(), '/') == 1 && endsWith(p, ".app") && p.size() > 12; };
     nodes.reserve(source_.entries.size() + 256);
     std::string lastParent;
-    // Folders are kept when everything in them is removed, unless they are removed themselves.
+    // An emptied folder stays, unless it was removed itself.
     auto keepParents = [&](const std::string& path) {
         const size_t slash = path.rfind('/');
         if (slash == std::string::npos || (slash == lastParent.size() && !path.compare(0, slash, lastParent))) return;
@@ -214,7 +170,7 @@ void Signing::collect()
         if (!removed(e->path) && !ed.files.count(e->path)) folders.insert(e->path);
         if (e->watch && !removed(e->path)) throw Unsupported("is part of a Watch app that should go along", e->path);
     }
-    // Nodes stay sorted by path throughout: these already are, and later ones are merged in.
+    // Nodes are always sorted by path.
     for (Entry* e : source_.sorted) {
         keepParents(e->path);
         if (removed(e->path) || ed.files.count(e->path)) continue;
@@ -259,7 +215,7 @@ void Signing::collect()
     for (auto& f : ed.files) if (f.first != profile) memory(f.first, f.second, !ed.written.count(f.first));
     const int oldProfile = find(profile);
     if (oldProfile >= 0) nodes.erase(nodes.begin() + oldProfile);
-    memory(profile, req_.identity->asset.m_strProvData, false);
+    memory(profile, req_.identity->profile, false);
 
     for (auto& f : folders) {
         Node n;
@@ -273,9 +229,8 @@ void Signing::collect()
     std::string checked;
     for (auto& n : nodes) {
         if (n.type == Entry::FOLDER) continue;
-        // BundleHygiene removes debug symbols, so this is a folder it didn't take for one.
         if (n.entry && n.entry->debugSymbols) throw Unsupported("is in an unusual debug symbol folder", *n.path);
-        // Nothing may sit inside a file or behind a link.
+        // Nothing can be inside a file or behind a link.
         const size_t slash = n.path->rfind('/');
         if (slash != checked.size() || n.path->compare(0, slash, checked)) {
             checked.assign(*n.path, 0, slash);
@@ -292,8 +247,7 @@ void Signing::collect()
     }
 }
 
-// Follows `rel` from the folder `base`, through links, without leaving `base` (within) or the app. Returns the node, -1
-// when something is missing, -2 when the path leaves.
+// Follows `rel` from `base`, links and all. -1 if it leads nowhere, -2 if it leaves the app (or `base`, with `within`).
 int Signing::resolve(const std::string& base, const std::string& rel, bool within, std::string* why) const
 {
     std::vector<std::string> done, todo;
@@ -374,16 +328,16 @@ void Signing::findBundles()
             }
             throw Unsupported("has an Info.plist in an unusual encoding", path);
         }
-        jvalue jv;
-        jv.read_plist(f.plist);
-        f.id = jv["CFBundleIdentifier"].as_cstr();
-        f.exe = jv["CFBundleExecutable"].as_cstr();
+        Plist info;
+        Plist::parse(f.plist, info);
+        f.id = info["CFBundleIdentifier"].string();
+        f.exe = info["CFBundleExecutable"].string();
         for (const char* k : {"CFBundleIdentifier", "CFBundleExecutable"}) {
-            const jvalue v = jv[k];
-            if (!v.is_null() && !v.is_string()) throw Unsupported("has an Info.plist value of an unusual type", path);
+            const Plist::Kind kind = info[k].kind;
+            if (kind != Plist::NONE && kind != Plist::STRING) throw Unsupported("has an Info.plist value of an unusual type", path);
         }
         if (!root && endsWith(path, ".bundle")) {
-            // A .bundle is code only when it names an executable that is a Mach-O file.
+            // A .bundle only counts as code if its executable really is code.
             if (f.exe.empty()) return;
             std::string why;
             int i = resolve(path, f.exe, false, &why);
@@ -415,11 +369,8 @@ void Signing::findBundles()
         if (i >= 0 && nodes[i].type != Entry::FOLDER) throw Unsupported("isn't a folder", folder);
         i = find(seal);
         if (i >= 0 && nodes[i].type != Entry::FILE) throw Unsupported("isn't a file", seal);
-        // The classic path signs it as code first, then writes over it.
         if (i >= 0 && nodes[i].entry->machMagic) throw Unsupported("has code for an old seal", seal);
     }
-    std::set<std::string> seals;
-    for (auto& f : found) seals.insert(f.path + "/_CodeSignature/CodeResources");
     std::vector<Node> extra;
     for (auto& f : found) {
         const std::string folder = f.path + "/_CodeSignature";
@@ -437,7 +388,21 @@ void Signing::findBundles()
         n.seal = (int)(&f - &found[0]);
         extra.push_back(n);
     }
-    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [&](const Node& n) { return endsWith(*n.path, "/CodeResources") && seals.count(*n.path); }), nodes.end());
+    // Out with the old seals, and anything else from an old signature. iOS won't install an app that lists those.
+    std::set<std::string> signedFolders;
+    for (auto& f : found) signedFolders.insert(f.path);
+    auto stale = [&](const Node& n) {
+        const std::string& p = *n.path;
+        for (const char* name : {"/_CodeSignature", "/CodeResources", "/_MASReceipt"}) {
+            const size_t length = strlen(name);
+            for (size_t at = p.find(name); at != std::string::npos; at = p.find(name, at + 1)) {
+                const size_t end = at + length;
+                if ((end == p.size() || p[end] == '/') && signedFolders.count(p.substr(0, at))) return end < p.size() || strcmp(name, "/_CodeSignature") != 0;
+            }
+        }
+        return false;
+    };
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), stale), nodes.end());
     merge(std::move(extra));
 
     for (auto& f : found) {
@@ -467,7 +432,7 @@ void Signing::findBundles()
         if (nodes[i].mach >= 0) throw Unsupported("shares its executable with another bundle", x.path);
         nodes[i].mach = x.exe = (int)machs.size();
         machs.push_back(std::move(m));
-        // Where the plist's own spelling of the executable differs from its real path, the seal leaves out both.
+        // The plist can spell the path differently from the real one. The seal leaves out both.
         x.seal = found[b].exe;
     }
 }
@@ -478,7 +443,7 @@ void Signing::findMachs()
         Node& n = nodes[i];
         if (n.type != Entry::FILE || !n.entry || !n.entry->mach || n.mach >= 0) continue;
         if (!isUnder(*n.path, app)) throw Unsupported("is code outside the app", *n.path);
-        // Code at the root of a folder that looks like a bundle but isn't signed as one: iOS may see it differently.
+        // Looks like a bundle but we don't sign it as one. iOS might.
         const std::string folder = parentOf(*n.path);
         if (folder != app && !byBundlePath_.count(folder) && find(folder + "/Info.plist") >= 0) throw Unsupported("is code in a folder that is only partly a bundle", *n.path);
         std::unique_ptr<MachOutput> m(new MachOutput);
@@ -489,16 +454,16 @@ void Signing::findMachs()
     }
 }
 
-// ---- Mach-O layout ------------------------------------------------------------------------------------------------
+// Mach-O layout
 
 size_t Signing::blobSize(const std::string& id, bool executable, const std::string& ent, bool sealed, uint64_t code) const
 {
-    const ZSignAsset& a = req_.identity->asset;
-    const std::string xml = entitlementsSlot(executable ? ent : kEmptyEntitlements), der = derSlot(executable ? ent : "");
+    const Identity& who = *req_.identity;
+    const std::string xml = entitlementsBlob(executable ? ent : kEmptyEntitlements), der = derEntitlementsBlob(executable ? ent : "");
     const size_t special = !der.empty() ? 7 : !xml.empty() ? 5 : sealed ? 3 : 2;
-    const size_t directory = 88 + id.size() + 1 + a.m_strTeamId.size() + 1 + 32 * special + 32 * (size_t)((code + kPage - 1) / kPage);
+    const size_t directory = kCodeDirectoryHeader + id.size() + 1 + who.team.size() + 1 + 32 * special + 32 * (size_t)((code + kPage - 1) / kPage);
     const size_t count = 3 + !xml.empty() + !der.empty();
-    return 12 + 8 * count + directory + requirementsSlot(id, a.m_strSubjectCN).size() + xml.size() + der.size() + req_.identity->cmsSize;
+    return 12 + 8 * count + directory + requirementsBlob(id, who.commonName).size() + xml.size() + der.size() + who.cmsSize;
 }
 
 void Signing::planMach(MachOutput& m)
@@ -531,8 +496,8 @@ void Signing::planMach(MachOutput& m)
         m.infos.push_back(info);
     }
 
-    // What it is signed as. The classic pipeline signs a bundle's executable twice, first like any loose file, and
-    // that first round can already make it grow.
+    // zsign signs a bundle's executable twice, first as a loose file, and that can be enough to make it grow. To end up
+    // with the same file we have to know both sizes.
     std::string looseId = embeddedIdentifier(embedded);
     if (looseId.empty()) looseId = baseName(path);
     auto planned = req_.entitlements.find(rel);
@@ -540,7 +505,7 @@ void Signing::planMach(MachOutput& m)
     if (m.bundle >= 0) {
         const Bundle& b = *bundles[m.bundle];
         auto ent = req_.entitlements.find(m.bundle ? b.path.substr(app.size() + 1) : "/");
-        m.entitlements = ent != req_.entitlements.end() ? ent->second : req_.entitlements.empty() ? req_.identity->asset.m_strEntitleData : "";
+        m.entitlements = ent != req_.entitlements.end() ? ent->second : req_.entitlements.empty() ? req_.identity->entitlements : "";
         m.identifier = b.identifier;
         m.infoSHA256 = b.infoSHA256;
     } else {
@@ -564,7 +529,7 @@ void Signing::planMach(MachOutput& m)
         out.length = s.length;
         if (grow) {
             const uint64_t longer = grownLength(h.codeLength);
-            // A slice that already has more than that keeps its size; the classic signer gives up on it.
+            // Already bigger than that? Leave the size alone.
             if (longer > s.length || !hasRoom(s, h, out.blobSize)) {
                 out.length = std::max(longer, s.length);
                 m.heads[i] = resized(m.heads[i], h, s.length, out.length);
@@ -589,7 +554,7 @@ void Signing::planMach(MachOutput& m)
         zero(h.codeLength - s.bodyEnd);
         out.blobPiece = (int)m.pieces.size();
         m.pieces.push_back({Piece::BLOB, out.blobSize, "", 0, nullptr});
-        // The rest of the signature area is cleared; bytes behind it, if a file has any, stay.
+        // Clear the rest of the old signature. If there's anything after it, that stays.
         uint64_t at = h.codeLength + out.blobSize;
         if (req_.keepOldSignatures && h.hasSignature && at < s.length) {
             original(s.offset + at, s.length - at, nullptr);
@@ -603,7 +568,7 @@ void Signing::planMach(MachOutput& m)
         }
         zero(out.length - at);
     };
-    // Like the classic signer, a fat file with one slice that has to grow becomes a thin one.
+    // A fat file with one slice that has to grow comes out thin. zsign does the same.
     if (!mach.fat || (grow && m.slices.size() == 1)) slice(0);
     else if (!grow) {
         std::vector<size_t> order(m.slices.size());
@@ -622,9 +587,9 @@ void Signing::planMach(MachOutput& m)
         uint64_t at = m.fatHead.size() + (16384 - m.fatHead.size() % 16384);
         for (size_t i = 0; i < m.slices.size(); i++) {
             head += m.fatHead.substr(8 + 20 * i, 8);
-            be32(head, (uint32_t)at);
-            be32(head, (uint32_t)m.slices[i].length);
-            be32(head, 14);
+            addBE32(head, (uint32_t)at);
+            addBE32(head, (uint32_t)m.slices[i].length);
+            addBE32(head, 14);
             at += m.slices[i].length;
             at += 16384 - at % 16384;
             if (at > UINT32_MAX) throw Unsupported("would grow past 4 GB");
@@ -644,44 +609,103 @@ void Signing::planMach(MachOutput& m)
     source_.demandHeads(e, m.digested ? std::vector<std::string>{m.start} : std::vector<std::string>());
 }
 
-// ---- CodeResources ------------------------------------------------------------------------------------------------
+// CodeResources
 
-// The document without files, exactly as the classic pipeline's plist writer lays it out.
-static const std::string& sealFrame()
-{
-    static const std::string frame = [] {
-        jvalue r;
-        r["files"] = jvalue(jvalue::E_OBJECT);
-        r["files2"] = jvalue(jvalue::E_OBJECT);
-        r["rules"]["^.*"] = true;
-        r["rules"]["^.*\\.lproj/"]["optional"] = true;
-        r["rules"]["^.*\\.lproj/"]["weight"] = 1000.0;
-        r["rules"]["^.*\\.lproj/locversion.plist$"]["omit"] = true;
-        r["rules"]["^.*\\.lproj/locversion.plist$"]["weight"] = 1100.0;
-        r["rules"]["^Base\\.lproj/"]["weight"] = 1010.0;
-        r["rules"]["^version.plist$"] = true;
-        r["rules2"]["^.*"] = true;
-        r["rules2"][".*\\.dSYM($|/)"]["weight"] = 11.0;
-        r["rules2"]["^(.*/)?\\.DS_Store$"]["omit"] = true;
-        r["rules2"]["^(.*/)?\\.DS_Store$"]["weight"] = 2000.0;
-        r["rules2"]["^.*\\.lproj/"]["optional"] = true;
-        r["rules2"]["^.*\\.lproj/"]["weight"] = 1000.0;
-        r["rules2"]["^.*\\.lproj/locversion.plist$"]["omit"] = true;
-        r["rules2"]["^.*\\.lproj/locversion.plist$"]["weight"] = 1100.0;
-        r["rules2"]["^Base\\.lproj/"]["weight"] = 1010.0;
-        r["rules2"]["^Info\\.plist$"]["omit"] = true;
-        r["rules2"]["^Info\\.plist$"]["weight"] = 20.0;
-        r["rules2"]["^PkgInfo$"]["omit"] = true;
-        r["rules2"]["^PkgInfo$"]["weight"] = 20.0;
-        r["rules2"]["^embedded\\.provisionprofile$"]["weight"] = 20.0;
-        r["rules2"]["^version\\.plist$"]["weight"] = 20.0;
-        string s;
-        r.style_write_plist(s);
-        return s;
-    }();
-    return frame;
-}
-
+// CodeResources minus the lists of files. The rules are the same in every signed app.
+const char kSealStart[] = R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+)xml";
+const char kSealRules[] = R"xml(	<key>rules</key>
+	<dict>
+		<key>^.*</key>
+		<true/>
+		<key>^.*\.lproj/</key>
+		<dict>
+			<key>optional</key>
+			<true/>
+			<key>weight</key>
+			<real>1000</real>
+		</dict>
+		<key>^.*\.lproj/locversion.plist$</key>
+		<dict>
+			<key>omit</key>
+			<true/>
+			<key>weight</key>
+			<real>1100</real>
+		</dict>
+		<key>^Base\.lproj/</key>
+		<dict>
+			<key>weight</key>
+			<real>1010</real>
+		</dict>
+		<key>^version.plist$</key>
+		<true/>
+	</dict>
+	<key>rules2</key>
+	<dict>
+		<key>^.*</key>
+		<true/>
+		<key>.*\.dSYM($|/)</key>
+		<dict>
+			<key>weight</key>
+			<real>11</real>
+		</dict>
+		<key>^(.*/)?\.DS_Store$</key>
+		<dict>
+			<key>omit</key>
+			<true/>
+			<key>weight</key>
+			<real>2000</real>
+		</dict>
+		<key>^.*\.lproj/</key>
+		<dict>
+			<key>optional</key>
+			<true/>
+			<key>weight</key>
+			<real>1000</real>
+		</dict>
+		<key>^.*\.lproj/locversion.plist$</key>
+		<dict>
+			<key>omit</key>
+			<true/>
+			<key>weight</key>
+			<real>1100</real>
+		</dict>
+		<key>^Base\.lproj/</key>
+		<dict>
+			<key>weight</key>
+			<real>1010</real>
+		</dict>
+		<key>^Info\.plist$</key>
+		<dict>
+			<key>omit</key>
+			<true/>
+			<key>weight</key>
+			<real>20</real>
+		</dict>
+		<key>^PkgInfo$</key>
+		<dict>
+			<key>omit</key>
+			<true/>
+			<key>weight</key>
+			<real>20</real>
+		</dict>
+		<key>^embedded\.provisionprofile$</key>
+		<dict>
+			<key>weight</key>
+			<real>20</real>
+		</dict>
+		<key>^version\.plist$</key>
+		<dict>
+			<key>weight</key>
+			<real>20</real>
+		</dict>
+	</dict>
+</dict>
+</plist>
+)xml";
 static void escaped(std::string& to, const char* p, size_t n)
 {
     for (size_t i = 0; i < n; i++) {
@@ -702,12 +726,7 @@ void Signing::planSeal(int b)
         const std::string after = x.path + "0";     // '0' follows '/'
         last = (size_t)(std::lower_bound(nodes.begin(), nodes.end(), after, [](const Node& n, const std::string& p) { return *n.path < p; }) - nodes.begin());
     }
-    const std::string& frame = sealFrame();
-    const std::string none1 = "\t<key>files</key>\n\t<dict/>\n", none2 = "\t<key>files2</key>\n\t<dict/>\n";
-    const size_t at1 = frame.find(none1), at2 = frame.find(none2);
-    if (at1 == std::string::npos || at2 != at1 + none1.size()) throw Unsupported("the seal couldn't be laid out");
-
-    // Written in parts, in parallel: some apps have tens of thousands of files.
+    // In parallel, some apps have tens of thousands of files.
     struct Part {
         std::string t;
         std::vector<Bundle::Hole> holes;
@@ -736,7 +755,7 @@ void Signing::planSeal(int b)
         if (endsWith(*n.path, ".lproj/locversion.plist") && length >= 23) continue;
         files.push_back({i, key, length, strstr(key, ".lproj/") != nullptr});
     }
-    // Info.plist and PkgInfo at the root and .DS_Store anywhere are sealed in the old list only.
+    // These only go in the old list.
     auto omitted = [](const Item& f) {
         const char* slash = strrchr(f.key, '/');
         return !strcmp(f.key, "Info.plist") || !strcmp(f.key, "PkgInfo") || !strcmp(slash ? slash + 1 : f.key, ".DS_Store");
@@ -779,28 +798,28 @@ void Signing::planSeal(int b)
         tail.t += "</string>\n\t\t</dict>\n";
         x.sealed++;
     }
-    // A file is listed with two hashes.
+    // Two hashes per file.
     for (size_t k = blocks; k < parts.size(); k++) x.sealed += parts[k].holes.size() / 2;
 
     size_t size1 = 0, size2 = 0;
     for (size_t k = 0; k < parts.size(); k++) (k < blocks ? size1 : size2) += parts[k].t.size();
-    const std::string open1 = "\t<key>files</key>\n\t<dict>\n", open2 = "\t<key>files2</key>\n\t<dict>\n", close = "\t</dict>\n";
     std::string& t = x.seal;
-    t.reserve(frame.size() + size1 + size2 + 128);
-    t.assign(frame, 0, at1);
+    t.reserve(sizeof(kSealStart) + sizeof(kSealRules) + size1 + size2 + 128);
+    t = kSealStart;
     std::vector<size_t> starts(parts.size()), holesAt(parts.size());
     size_t holes = 0;
-    auto place = [&](size_t from, size_t to, size_t size, const std::string& open, const std::string& none) {
-        if (!size) { t += none; return; }
-        t += open;
+    auto place = [&](size_t from, size_t to, size_t size, const std::string& name) {
+        t += "\t<key>" + name + "</key>\n";
+        if (!size) { t += "\t<dict/>\n"; return; }
+        t += "\t<dict>\n";
         size_t at = t.size();
         for (size_t k = from; k < to; k++) { starts[k] = at; at += parts[k].t.size(); holesAt[k] = holes; holes += parts[k].holes.size(); }
         t.resize(at);
-        t += close;
+        t += "\t</dict>\n";
     };
-    place(0, blocks, size1, open1, none1);
-    place(blocks, parts.size(), size2, open2, none2);
-    t.append(frame, at2 + none2.size(), std::string::npos);
+    place(0, blocks, size1, "files");
+    place(blocks, parts.size(), size2, "files2");
+    t += kSealRules;
     x.holes.resize(holes);
     source_.pool.each(parts.size(), [&](size_t k) {
         Part& p = parts[k];
@@ -810,7 +829,7 @@ void Signing::planSeal(int b)
     });
 }
 
-// ---- Hashes and signatures ----------------------------------------------------------------------------------------
+// Hashes and signatures
 
 void Signing::run(std::function<void()> f)
 {
@@ -847,8 +866,8 @@ Signing::~Signing()
 void Signing::start()
 {
     if (started_.exchange(true)) return;
-    // Which bundle seals each file: the nearest one around it. Bundles are sorted by path, so inner ones come later.
-    std::vector<int> owner(nodes.size(), 0);     // what lies outside the app is waited for with it
+    // The nearest bundle around a file is the one that seals it. Inner ones come later in the list, so they win.
+    std::vector<int> owner(nodes.size(), 0);     // anything outside the app goes with the app
     for (size_t b = 0; b < bundles.size(); b++) {
         const std::string prefix = bundles[b]->path + "/";
         auto it = std::lower_bound(nodes.begin(), nodes.end(), prefix, [](const Node& n, const std::string& p) { return *n.path < p; });
@@ -856,7 +875,6 @@ void Signing::start()
     }
     for (auto& b : bundles) b->pending = 1;
     for (auto& b : bundles) if (b->parent >= 0) bundles[b->parent]->pending++;
-    // `then` runs once the entry is hashed.
     auto when = [&](Entry& e, std::function<void()> then) {
         Entry* p = &e;
         tasks_++;
@@ -917,56 +935,55 @@ void Signing::sealBundle(int b)
     if (x.parent >= 0) step(x.parent);
 }
 
-std::string Signing::blob(MachOutput& m, size_t i, const std::string* resources)
+std::string Signing::signature(MachOutput& m, size_t i, const std::string* resources)
 {
     const Slice& s = nodes[m.node].entry->mach->slices[i];
     const MachHead& h = m.infos[i];
-    const ZSignAsset& a = req_.identity->asset;
     const bool exe = h.filetype == 2;
-    const std::string xml = entitlementsSlot(exe ? m.entitlements : kEmptyEntitlements), der = derSlot(exe ? m.entitlements : "");
-    const std::string requirements = requirementsSlot(m.identifier, a.m_strSubjectCN);
+    const std::string xml = entitlementsBlob(exe ? m.entitlements : kEmptyEntitlements), der = derEntitlementsBlob(exe ? m.entitlements : "");
+    const std::string requirements = requirementsBlob(m.identifier, req_.identity->commonName);
 
-    uint64_t flags = exe ? 1 : 0;       // CS_EXECSEG_MAIN_BINARY
-    if (!xml.empty()) {
-        const char* key = strstr(xml.c_str() + 8, "<key>get-task-allow</key>");
-        if (key) {
-            const char *yes = strstr(key, "<true/>"), *no = strstr(key, "<false/>");
-            if (yes && (!no || yes < no)) flags |= 0x10;    // CS_EXECSEG_ALLOW_UNSIGNED
-        }
+    CodeDirectory d;
+    d.identifier = m.identifier;
+    d.team = req_.identity->team;
+    d.codeLength = (uint32_t)h.codeLength;
+    d.execSegLimit = h.execSegLimit;
+    if (exe) {
+        d.execSegFlags = 1;                                     // the main binary
+        Plist allowed;
+        Plist::parse(m.entitlements, allowed);
+        if (allowed["get-task-allow"].kind == Plist::BOOL && allowed["get-task-allow"].number) d.execSegFlags |= 0x10;   // may be debugged
     }
+    d.info = m.infoSHA256;
+    d.requirements = sha256(requirements);
+    if (resources) d.resources = *resources;
+    if (!xml.empty()) d.entitlements = sha256(xml);
+    if (!der.empty()) d.derEntitlements = sha256(der);
 
-    // The pages the header covers are hashed now, from the header as it ships.
-    std::vector<uint8_t> pages = s.pages;
+    // The first pages have the header in them, which is only final now.
+    d.pages.assign((const char*)s.pages.data(), s.pages.size());
     std::string head = m.heads[i];
     if (head.size() == s.bodyEnd) head.resize((size_t)h.codeLength, 0);
     const size_t whole = head.size() / kPage;
-    sha256Pages((const uint8_t*)head.data(), whole, pages.data());
-    if (head.size() % kPage) SHA256((const uint8_t*)head.data() + whole * kPage, head.size() % kPage, &pages[whole * 32]);
+    uint8_t* pages = (uint8_t*)&d.pages[0];
+    sha256Pages((const uint8_t*)head.data(), whole, pages);
+    if (head.size() % kPage) SHA256((const uint8_t*)head.data() + whole * kPage, head.size() % kPage, pages + whole * 32);
 
-    std::string cd;
-    const std::string empty(32, 0);
-    if (!ZSign::SlotBuildCodeDirectory(true, pages.data(), (uint32_t)h.codeLength, pages.data(), (uint32_t)pages.size(), h.execSegLimit, flags,
-                                       m.identifier, a.m_strTeamId, m.infoSHA256, sha256(requirements), resources ? *resources : empty,
-                                       xml.empty() ? empty : sha256(xml), der.empty() ? empty : sha256(der), exe, false, cd)) {
-        throw Unsupported("the code directory couldn't be built");
-    }
-    const std::string cms = req_.identity->cms(cd);
+    const std::string directory = codeDirectoryBlob(d), cms = req_.identity->cms(directory);
     if (cms.empty()) throw Unsupported("the signature couldn't be made");
 
-    struct Part { uint32_t type; const std::string* bytes; };
-    std::vector<Part> parts = {{CSSLOT_CODEDIRECTORY, &cd}, {CSSLOT_REQUIREMENTS, &requirements}};
-    if (!xml.empty()) parts.push_back({CSSLOT_ENTITLEMENTS, &xml});
-    if (!der.empty()) parts.push_back({CSSLOT_DER_ENTITLEMENTS, &der});
-    parts.push_back({CSSLOT_SIGNATURESLOT, &cms});
-    size_t at = 12 + 8 * parts.size(), total = at;
-    for (auto& p : parts) total += p.bytes->size();
-    std::string out;
-    out.reserve(m.slices[i].blobSize);
-    be32(out, CSMAGIC_EMBEDDED_SIGNATURE);
-    be32(out, (uint32_t)total);
-    be32(out, (uint32_t)parts.size());
-    for (auto& p : parts) { be32(out, p.type); be32(out, (uint32_t)at); at += p.bytes->size(); }
-    for (auto& p : parts) out += *p.bytes;
+    std::vector<std::pair<uint32_t, const std::string*>> parts = {{kCodeDirectorySlot, &directory}, {kRequirementsSlot, &requirements}};
+    if (!xml.empty()) parts.push_back({kEntitlementsSlot, &xml});
+    if (!der.empty()) parts.push_back({kDEREntitlementsSlot, &der});
+    parts.push_back({kSignatureSlot, &cms});
+    std::string list, contents;
+    addBE32(list, (uint32_t)parts.size());
+    for (auto& p : parts) {
+        addBE32(list, p.first);
+        addBE32(list, (uint32_t)(12 + 8 * parts.size() + contents.size()));
+        contents += *p.second;
+    }
+    std::string out = blob(kSignatureMagic, list + contents);
     if (out.size() > m.slices[i].blobSize) throw Unsupported("the signature is larger than planned");
     out.resize(m.slices[i].blobSize, 0);
     return out;
@@ -988,11 +1005,11 @@ void Signing::finishMach(int index)
             machDone(index);
             return;
         }
-        for (size_t i = 0; i < m.slices.size(); i++) m.pieces[m.slices[i].blobPiece].bytes = blob(m, i, m.bundle >= 0 ? &resources : nullptr);
+        for (size_t i = 0; i < m.slices.size(); i++) m.pieces[m.slices[i].blobPiece].bytes = signature(m, i, m.bundle >= 0 ? &resources : nullptr);
 
         Digests d;
         size_t from = 0;                // the first piece not in `d` yet
-        bool read = m.digested;         // unchanged code has to be read again for its hashes
+        bool read = m.digested;         // whether the code has to be read again
         if (m.digested && e.mach->simple()) {
             read = false;
             const Midstate* found = nullptr;
@@ -1048,7 +1065,7 @@ void Signing::machDone(int index)
     changed_.notify_all();
 }
 
-// Everything a finished Mach-O depends on.
+// If any of this changes the signature does too.
 std::string Signing::signingKey(const MachOutput& m, const std::string& resources) const
 {
     std::string k;

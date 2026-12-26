@@ -1,5 +1,5 @@
-// The original IPA, read in place: its entries, what each file is, and every hash signing needs. Hashing starts as
-// soon as the IPA is opened and needs neither certificate nor plan, so most of it is over before anyone taps Install.
+// The original IPA, read straight from the file. Hashing starts the moment it's opened. That doesn't need a certificate,
+// so it's mostly done by the time someone taps Install.
 #pragma once
 #include "hash.h"
 #include "inflate.h"
@@ -16,14 +16,14 @@
 
 namespace burrow {
 
-// Thrown for anything this engine leaves to the classic pipeline: input it doesn't take, or input that is damaged.
+// Not an app we can sign. Try another signer, unless it's damaged.
 struct Unsupported {
     std::string reason, file;
-    bool damaged;                  // the IPA is broken, so no signer can do anything with it
+    bool damaged;                  // the IPA itself is broken
     Unsupported(std::string r, std::string f = "", bool d = false) : reason(std::move(r)), file(std::move(f)), damaged(d) {}
 };
 
-// What signing needs from one Mach-O header (little-endian, 32 or 64 bit).
+// The bits of a Mach-O header we care about.
 struct MachHead {
     bool is64 = false, hasSignature = false, hasInfoPlist = false;
     uint32_t cputype = 0, cpusubtype = 0, filetype = 0, ncmds = 0, sizeofcmds = 0;
@@ -37,17 +37,17 @@ struct MachHead {
     size_t commandsEnd() const { return headerSize() + sizeofcmds; }
     uint64_t freeSpace() const { return firstData != UINT64_MAX && firstData > commandsEnd() ? firstData - commandsEnd() : 0; }
 };
-// Bytes needed before parseHead can run, from the first 32 bytes. Throws Unsupported.
+// How much of the file parseHead needs, going by the first 32 bytes.
 size_t headBytes(const std::string& head, uint64_t sliceLength);
 MachHead parseHead(const std::string& head, uint64_t sliceLength);
 
 struct Slice {
     uint64_t offset = 0, length = 0;
-    std::string head;              // the header, load commands and free space behind them: whole pages, or all of it
+    std::string head;              // header, load commands and the free space after them, in whole pages
     MachHead info;
     std::string infoPlist;         // embedded __info_plist
     uint64_t bodyEnd = 0;          // where code stops: min(codeLength, length)
-    std::vector<uint8_t> pages;    // SHA-256 per page of [0, codeLength); pages inside `head` are left for the signer
+    std::vector<uint8_t> pages;    // SHA-256 of each page. The ones inside `head` are done when signing
     uint32_t bodyCrc = 0;          // CRC-32 of [head.size(), bodyEnd)
     std::string tail;              // [bodyEnd, length): the old signature
     uint64_t bodyLength() const { return bodyEnd > head.size() ? bodyEnd - head.size() : 0; }
@@ -55,13 +55,13 @@ struct Slice {
 
 struct Mach {
     bool fat = false;
-    std::string fatHead;           // the start of a fat file: its header, and the gap behind it when there is one slice
+    std::string fatHead;           // fat header, plus the gap after it if there's only one slice
     std::vector<Slice> slices;
-    // One slice with nothing unknown in front of it: its new hashes can be prepared from its possible headers.
+    // One slice, right at the start. We can guess its new header and hash ahead.
     bool simple() const { return slices.size() == 1 && slices[0].offset == fatHead.size(); }
 };
 
-// A digest over a possible new start of the file plus the unchanged code, ready to continue into a new signature.
+// Hash of a guessed header plus all the code, waiting for the signature to be added.
 struct Midstate {
     std::string head;
     Digests digests;
@@ -70,7 +70,7 @@ struct Midstate {
 struct Checkpoint {
     uint64_t out;
     Inflate decoder;
-    std::string window;            // 32 KB before `out`, then what was already decoded past it
+    std::string window;            // the 32 KB before `out`, then anything already unpacked past it
 };
 
 struct Entry {
@@ -83,10 +83,10 @@ struct Entry {
     const uint8_t* data = nullptr;
     std::string link;
 
-    bool machMagic = false;        // starts with a Mach-O or fat magic (such files get mode 0755)
-    bool debugSymbols = false;     // inside a .dSYM folder: never signed
-    bool watch = false;            // part of a Watch app, which never goes along: neither looked at nor hashed
-    std::unique_ptr<Mach> mach;    // set when it is code to sign
+    bool machMagic = false;        // starts like a Mach-O, so it gets mode 0755
+    bool debugSymbols = false;     // in a .dSYM, never signed
+    bool watch = false;            // in a Watch app. We leave those out, so don't bother with it
+    std::unique_ptr<Mach> mach;    // set if it's code
 
     enum State { WAITING, RUNNING, READY, FAILED };
     std::atomic<int> state{WAITING};
@@ -96,21 +96,20 @@ struct Entry {
     std::string error;
     bool damaged = false;          // failed because the file is broken
     std::chrono::steady_clock::time_point began;   // when hashing it started
-    std::shared_ptr<void> owned;   // backing memory for entries that don't come from the IPA
+    std::shared_ptr<void> owned;   // keeps `data` alive for files that aren't from the IPA
 };
 
-// For a .bundle whose Info.plist the signer can't read, such as the old text format iOS still takes: whether it can only
-// be resources, as the classic path takes it to be. It is when the file never mentions an executable and nothing in the
-// folder is code or a link, which could lead to some. Any doubt is a no.
+// iOS still reads the old text plists and we don't. A .bundle with one is fine as long as it's only resources: no
+// mention of an executable, no code in the folder and no links that could lead to some.
 bool namesNoExecutable(const std::string& plist);
 inline bool onlyResource(const Entry& e) { return e.type != Entry::LINK && !e.machMagic && !e.mach && !e.debugSymbols; }
 
-// Sequential plain bytes of one entry.
+// Reads one file front to back, unpacked.
 class Reader {
 public:
     static constexpr size_t kChunk = 256 << 10;
     explicit Reader(const Entry& e, const Checkpoint* from = nullptr);
-    void read(uint8_t* to, size_t n);                  // throws Unsupported when the data ends early or is damaged
+    void read(uint8_t* to, size_t n);                  // throws if the data is cut short or damaged
     void skip(uint64_t to);                            // forward to an absolute offset
     uint64_t position() const { return at_; }
 
@@ -125,8 +124,8 @@ private:
     bool done_ = false;
 };
 
-// Memory for unpacked chunks, handed out again as it is: clearing it, or having the system map fresh pages for every
-// chunk, takes a good part of the time unpacking does. Whoever gets a buffer must not read what it didn't write.
+// Reused buffers for unpacked chunks. Fresh memory has to be mapped and zeroed, and that took nearly as long as the
+// unpacking. They come back dirty, so only read what you wrote.
 class Buffers {
 public:
     typedef std::unique_ptr<uint8_t[]> Ref;
@@ -160,41 +159,38 @@ private:
 class Source {
 public:
     ~Source();
-    // Asked just before a Mach-O is hashed: what it may start with once signed (all bytes in front of the unchanged
-    // code). Only for files that are `simple`.
+    // Called before hashing a `simple` Mach-O: what might the file start with once it's signed?
     typedef std::function<std::vector<std::string>(const Entry&)> Predict;
-    // Maps the IPA, reads its directory, finds the Mach-Os and hashes everything in the background, each file from the
-    // moment it has been looked at. Throws Unsupported.
+    // Returns once we know what every file is. Hashing carries on in the background.
     static std::unique_ptr<Source> open(const std::string& path, Predict predict = nullptr);
 
     std::vector<std::unique_ptr<Entry>> entries;       // Payload/ only, archive order
     std::map<std::string, Entry*> byPath;              // files and links
     std::vector<Entry*> sorted, folders;               // files and links by path; folders that have an entry
     uint64_t fileSize = 0, hashTotal = 0;              // hashTotal: plain bytes of all files
-    std::string appPath() const;                       // Payload/X.app, the first one; "" when there is none
+    std::string appPath() const;                       // Payload/X.app
 
-    void wait(Entry& e);                               // blocks until hashed; throws Unsupported on damage
+    void wait(Entry& e);                               // until it's hashed. Throws if it's damaged
     void waitAll();
-    // Calls `f` once the entry is hashed or has failed, at once when it already is. `f` runs on whichever thread gets
-    // there and must be quick. `forget` drops what `owner` still waits for and returns how many calls won't come.
+    // Calls `f` when the file is hashed or has failed, right away if it already has. Keep `f` short, it runs on whatever
+    // thread got there. `forget` cancels everything `owner` is waiting for and returns how many that was.
     void whenReady(Entry& e, const void* owner, std::function<void()> f);
     int forget(const void* owner);
     bool allReady() const { return unfinished_.load() == 0; }
-    // Hashes [head | code] of a `simple` Mach-O for a start nobody predicted. The entry must be ready.
+    // For when the guess was wrong: hashes the code again with the real header in front.
     Digests digestFor(Entry& e, const std::string& head);
-    // For a Mach-O that hasn't started: replaces the prediction. False when it's too late.
+    // Swaps the guess for a better one. False if hashing has already started.
     bool demandHeads(Entry& e, std::vector<std::string> heads);
 
-    // Random access to plain bytes. Large Mach-Os decode from checkpoints, ahead of the reader and in parallel.
+    // Unpacked bytes from anywhere in the file. Big ones are unpacked in parallel, ahead of the reader.
     void read(Entry& e, uint64_t offset, uint8_t* to, size_t n, bool ahead = true);
     std::string contents(Entry& e);                    // small files
 
     static void sniff(Entry& e, std::atomic<uint64_t>* budget = nullptr);                      // fills machMagic and mach
-    // An extra file, hashed like the rest. Asking for the same file again returns the first one.
+    // Adds a file that isn't in the IPA. Adding the same one twice gives you the first.
     Entry& add(const std::string& path, const std::string& bytes, uint32_t mode);
 
-    // Results of signing one Mach-O, by everything that goes into them, so that signing again after a change to one
-    // part of the app repeats only what the change touches.
+    // Signatures we already made. Change the app's name and sign again, and only the files that changed get redone.
     struct Signed {
         std::vector<std::string> blobs;
         uint32_t crc;
@@ -203,11 +199,11 @@ public:
     };
     std::shared_ptr<const Signed> signedBefore(const std::string& key);
     void remember(const std::string& key, std::shared_ptr<Signed> r);
-    void newRound();                                   // forgets what the last three rounds didn't use
+    void newRound();                                   // drops anything unused for three rounds
 
     Pool pool;
     std::atomic<uint64_t> hashedBytes{0};
-    // From opening to the last file of the IPA being hashed so far, in microseconds.
+    // Microseconds from opening the IPA to the last hash.
     std::atomic<int64_t> hashedAfter{0};
     struct Longest { int64_t microseconds = 0; uint64_t size = 0; };
     Longest longestFile() { std::lock_guard<std::mutex> g(lock_); return longest_; }

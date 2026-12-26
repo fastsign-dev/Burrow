@@ -1,5 +1,4 @@
-// CRC-32, SHA-1 and SHA-256 as the signer uses them. The page hasher and the CRC pick CPU instructions at run time
-// and fall back to OpenSSL and zlib.
+// CRC-32, SHA-1 and SHA-256, with whatever the CPU has for them. Otherwise it's OpenSSL and zlib.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -8,15 +7,15 @@
 namespace burrow {
 
 uint32_t crc32(uint32_t crc, const uint8_t* p, size_t n);
-// CRC of A followed by B, from the CRC of each and B's length.
+// CRC of A+B when you have both.
 uint32_t crc32Join(uint32_t a, uint32_t b, uint64_t lenB);
 uint32_t crc32Zeros(uint64_t n);
 
 constexpr size_t kPage = 4096;
-// SHA-256 of `n` consecutive 4096-byte pages into out[32 * n].
+// SHA-256 of `n` pages in a row.
 void sha256Pages(const uint8_t* p, size_t n, uint8_t* out);
 
-// Both digests a bundle seal needs, over one stream. Copyable: a copy is a point the stream can continue from.
+// A seal needs both hashes of a file. Copy it to branch off halfway.
 struct Digests {
     SHA_CTX s1;
     SHA256_CTX s256;
