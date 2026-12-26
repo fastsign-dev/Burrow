@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: It's about the FastSign app
+    url: https://github.com/fastsign-dev/FastSign/issues/new/choose
+    about: That one has its own list.
+  - name: It could expose someone's certificate
+    url: https://github.com/fastsign-dev/Burrow/security/advisories/new
+    about: Please tell me privately, not in an issue.
