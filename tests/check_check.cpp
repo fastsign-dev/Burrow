@@ -98,10 +98,16 @@ int main(int argc, char** argv) {
                                                 : false;
             };
             int missed = 0;
-            for (int i = 0; i < flips; i++) {
+            // The end record is tiny, so try every bit of it. The rest is random.
+            const int every = 22 * 8;
+            for (int i = -every; i < flips; i++) {
                 // Half of them at the end, where all the interesting stuff is.
                 at = i % 2 ? rng() % c.size : c.size - 1 - rng() % std::min<uint64_t>(c.size, 400000);
                 bit = (int)(rng() % 8);
+                if (i < 0) {
+                    at = c.size - 22 + (uint64_t)(i + every) / 8;
+                    bit = (i + every) % 8;
+                }
                 if (!checkIpa(c).ok) continue;
                 missed++;
                 int field;

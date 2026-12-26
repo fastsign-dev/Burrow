@@ -154,10 +154,12 @@ private:
         read(req_.size - tail, t.data(), tail);
         const uint8_t* e = t.data() + tail - 22;
         if (le32(e) != 0x06054b50 || le16(e + 20)) throw Problem{"The zip has no end record.", ""};
+        if (le32(e + 4) || le16(e + 8) != le16(e + 10)) throw Problem{"The zip says it has more than one part.", ""};
         uint64_t count = le16(e + 10), size = le32(e + 12), start = le32(e + 16), end = req_.size - 22;
         if (tail == 98 && le32(e - 20) == 0x07064b50) {
             const uint8_t* z = t.data();
             if (le32(z) != 0x06064b50 || le64(e - 12) != req_.size - 98) throw Problem{"The zip64 end record is damaged.", ""};
+            if (le64(z + 4) != 44 || le64(z + 16) || le64(z + 24) != le64(z + 32) || le32(e - 16) || le32(e - 4) != 1) throw Problem{"The zip64 end record is damaged.", ""};
             count = le64(z + 32); size = le64(z + 40); start = le64(z + 48);
             end = req_.size - 98;
         } else if (count == 0xffff || size == 0xffffffff || start == 0xffffffff) throw Problem{"The zip64 end record is missing.", ""};
