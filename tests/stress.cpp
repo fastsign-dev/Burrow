@@ -1,20 +1,16 @@
-// Concurrency and random access: signs the same IPA over and over while it is still being hashed, abandons some
-// attempts half way, reads the result in random pieces from several threads, and compares everything with one reference
-// copy.
+// Signs the same IPAs over and over while they're still being hashed, gives up halfway sometimes, and reads random bits
+// from several threads. It should always be the same bytes.
 //   stress SECONDS P12 PASSWORD PROFILE IPA...
-#include "../../FastSign/Sources/Burrow/ipa.h"
+#include "ipa.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <openssl/provider.h>
 #include <random>
 #include <thread>
 using namespace burrow;
 
 int main(int argc, char** argv) {
     if (argc < 6) return 64;
-    OSSL_PROVIDER_load(nullptr, "default");
-    OSSL_PROVIDER_load(nullptr, "legacy");
     auto id = Identity::load(argv[2], argv[4], argv[3]);
     if (!id) return 2;
     std::mt19937_64 rng(1);
@@ -37,7 +33,7 @@ int main(int argc, char** argv) {
                 q.identity = id;
                 for (const char* w : {"Watch", "WatchKit", "com.apple.WatchPlaceholder"})
                     q.edits.removed.insert(source->appPath() + "/" + w);
-                // An edited name now and then: some signatures can be reused, others can't.
+                // Change something now and then, so not every signature can be reused.
                 const bool plain = rng() % 2;
                 const std::set<std::string> watch = q.edits.removed;
                 Signing s(*source, q);

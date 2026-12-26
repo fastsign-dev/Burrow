@@ -1,4 +1,4 @@
-// burrow/hash.cpp against OpenSSL and zlib, then its speed.
+// Our hashes against OpenSSL and zlib, and how fast they are.
 #include "hash.h"
 #include <chrono>
 #include <cstdio>

@@ -1,5 +1,4 @@
-"""same_ipa.py CLASSIC.ipa BURROW.ipa: every file must be there with the same bytes, mode and link target, signatures
-included. Sign both with the clock frozen (tools/corpus-check/fixtime) and burrow_sign --keep-slack. Run with python3 -I."""
+"""same_ipa.py ZSIGN.ipa BURROW.ipa: are these two the same app, down to the last byte?"""
 import hashlib
 import sys
 import zipfile
@@ -20,7 +19,7 @@ def load(path):
 
 
 a, b = load(sys.argv[1]), load(sys.argv[2])
-bad = [f"only in classic: {n}" for n in a.keys() - b.keys()] + [f"only in burrow: {n}" for n in b.keys() - a.keys()]
+bad = [f"only in zsign: {n}" for n in a.keys() - b.keys()] + [f"only in burrow: {n}" for n in b.keys() - a.keys()]
 bad += [f"differs: {n} {a[n][1:]} {b[n][1:]}{'' if a[n][0] == b[n][0] else ' contents'}" for n in sorted(a.keys() & b.keys()) if a[n] != b[n]]
 print(f"{len(a)} entries, " + ("identical" if not bad else f"{len(bad)} DIFFERENT"))
 print("\n".join(bad[:15]))

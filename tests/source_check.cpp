@@ -1,6 +1,6 @@
-// Checks every hash, checksum and byte range burrow::Source reports against zlib and OpenSSL, entry by entry.
+// Every hash and checksum of every file, against zlib and OpenSSL.
 //   source_check IPA...
-#include "../../FastSign/Sources/Burrow/source.h"
+#include "source.h"
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
                 }
                 if (e.mach->simple()) {
                     Slice& sl = e.mach->slices[0];
-                    // None for the app's own executable, which no seal lists.
+                    // The app's own executable isn't in any seal.
                     const bool own = sl.info.filetype == 2 && std::count(e.path.begin(), e.path.end(), '/') == 2;
                     CHECK(e.midstates.size() == (own ? 0 : 2), "midstates");
                     for (size_t k = 0; k < e.midstates.size(); k++) {

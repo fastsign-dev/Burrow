@@ -1,15 +1,13 @@
-// Tests the checker (burrow/check): a signed IPA passes, and flipping any one bit of it doesn't.
+// Who checks the checker? Signs an IPA, flips one bit and sees if it notices. Then again, and again.
 //   check_check P12 PASSWORD PROFILE FLIPS IPA...
-// Also that the checker reads every byte of the IPA.
-// Prints what a flip got past it; only fields no installer looks at may be on that list.
-#include "../../FastSign/Sources/Burrow/check.h"
-#include "../../FastSign/Sources/Burrow/ipa.h"
+// Also makes sure it reads every single byte. A few zip fields nobody looks at are allowed to be wrong.
+#include "check.h"
+#include "ipa.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <openssl/provider.h>
 #include <random>
 using namespace burrow;
 
@@ -19,8 +17,6 @@ static double now() {
 
 int main(int argc, char** argv) {
     if (argc < 6) return 64;
-    OSSL_PROVIDER_load(nullptr, "default");
-    OSSL_PROVIDER_load(nullptr, "legacy");
     auto id = Identity::load(argv[1], argv[3], argv[2]);
     if (!id) return 2;
     const int flips = atoi(argv[4]);
@@ -40,7 +36,7 @@ int main(int argc, char** argv) {
             s.wait();
             CheckRequest c;
             c.size = ipa.size();
-            c.profile = id->asset.m_strProvData;
+            c.profile = id->profile;
             uint64_t at = UINT64_MAX;
             int bit = 0;
             std::mutex lock;
@@ -81,7 +77,6 @@ int main(int argc, char** argv) {
                 const uint64_t from = at - std::min<uint64_t>(at, 64);
                 const size_t n = (size_t)std::min<uint64_t>(128, c.size - from);
                 ipa.read(from, b, n);
-                // Where in the nearest zip header, if one is near.
                 field = -1;
                 kind = "";
                 for (int k = (int)(at - from); k >= 0; k--) {
@@ -104,7 +99,7 @@ int main(int argc, char** argv) {
             };
             int missed = 0;
             for (int i = 0; i < flips; i++) {
-                // Half anywhere, half in the last part: signatures, the seal and the directory.
+                // Half of them at the end, where all the interesting stuff is.
                 at = i % 2 ? rng() % c.size : c.size - 1 - rng() % std::min<uint64_t>(c.size, 400000);
                 bit = (int)(rng() % 8);
                 if (!checkIpa(c).ok) continue;

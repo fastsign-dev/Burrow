@@ -1,5 +1,5 @@
-// Differential test of burrow/inflate.cpp against zlib: every deflate stream of the zips given on the command line,
-// resumed at random limits and restarted from random block starts, then random and damaged streams.
+// Our inflate against zlib. Every file in the zips you give it, stopping and starting all over the place, then random
+// data and broken data.
 #include "inflate.h"
 #include <memory>
 #include <zlib.h>
@@ -24,7 +24,7 @@ static uint32_t rd(const uint8_t* p, int n) {
     return v;
 }
 
-// zlib's verdict: 1 = whole stream decoded, 0 = refused.
+// 1 if zlib likes it, 0 if not.
 static int viaZlib(const uint8_t* in, size_t n, size_t cap, Bytes& out, size_t& used) {
     z_stream z;
     memset(&z, 0, sizeof z);
@@ -49,7 +49,7 @@ struct Mark {
 
 static int viaBurrow(const uint8_t* in, size_t n, size_t cap, Bytes& out, size_t& used, mt19937* rng,
                      vector<Mark>* marks) {
-    // Input in its own allocation so ASan sees any read past the end.
+    // In a buffer of its own, so ASan notices if we read past the end.
     Bytes copy(in, in + n);
     copy.shrink_to_fit();
     unique_ptr<Inflate> f(new Inflate);
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
         munmap((void*)p, st.st_size);
         close(fd);
     }
-    // Made-up data at every zlib level and strategy, whole and damaged.
+    // Random data at every zlib level and strategy, some of it broken.
     size_t s0 = streams, b0 = bad;
     for (int i = 0; i < fuzz; i++) {
         size_t n = rng() % (rng() % 8 ? 3000 : 200000);
