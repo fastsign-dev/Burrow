@@ -19,8 +19,8 @@ These are from my iPhone, with the whole app signed:
 |---|---|
 | Pokémon GO | 0.3s |
 | MyFitnessPal | 0.4s |
+| Duolingo, 6,142 files | 0.5s |
 | Some 1.27 GB game | 1.1s |
-| YouTube Music | 1.7s |
 
 The long version is in [how it works](docs/how-it-works.md).
 
