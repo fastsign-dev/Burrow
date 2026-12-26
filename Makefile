@@ -9,9 +9,6 @@ ifdef OPENSSL
 FLAGS += -I$(OPENSSL)/include
 LIBS := $(OPENSSL)/lib/libcrypto.a -lz -lpthread -ldl
 endif
-ifneq ($(findstring x86_64,$(shell $(CXX) -dumpmachine)),)
-FLAGS += -mbmi2
-endif
 
 LIBRARY := $(patsubst src/%.cpp,$(OUT)/o/%.o,$(wildcard src/*.cpp))
 TESTS := $(patsubst tests/%.cpp,$(OUT)/%,$(wildcard tests/*.cpp))

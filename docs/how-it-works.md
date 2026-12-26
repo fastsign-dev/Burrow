@@ -52,7 +52,7 @@ never gets a whole app that turned out to be broken.
 ## Testing it
 
 `make check` is everything that works without a real app or certificate. It flips random bits in a signed app and makes
-sure the checker notices every time.
+sure the checker notices. A handful get past, but only in zip fields that nothing reads.
 
 The rest needs a real certificate and some real apps:
 

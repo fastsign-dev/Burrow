@@ -4,7 +4,7 @@ Copyright (C) 2026 selnea
 Burrow is under the GNU Affero General Public License, version 3 (see LICENSE), with one extra term, which section 7(b)
 of that licence allows:
 
-If you share or run something with Burrow in it, keep this notice, and say this somewhere people can actually find it,
-such as an about or licences screen:
+If you share something with Burrow in it, or let people use it over a network, keep this notice, and say this somewhere
+people can actually find it, such as an about or licences screen:
 
     Signs apps with Burrow by selnea, https://github.com/fastsign-dev/Burrow

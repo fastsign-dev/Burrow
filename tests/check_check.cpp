@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
                        : !strcmp(kind, "local") ? (field >= 4 && field < 6) || (field >= 10 && field < 14)
                                                 : false;
             };
-            int missed = 0;
+            int ignored = 0;
             // The end record is tiny, so try every bit of it. The rest is random.
             const int every = 22 * 8;
             for (int i = -every; i < flips; i++) {
@@ -109,17 +109,17 @@ int main(int argc, char** argv) {
                     bit = (i + every) % 8;
                 }
                 if (!checkIpa(c).ok) continue;
-                missed++;
                 int field;
                 const char* kind;
                 const bool harmless = harmlessAt(at, kind, field);
-                if (!harmless) {
+                if (harmless) ignored++;
+                else {
                     bad++;
                     printf("  MISSED byte %llu of %llu bit %d (%s field %d)\n", (unsigned long long)at,
                            (unsigned long long)c.size, bit, kind, field);
                 }
             }
-            printf("  %d flips, %d got past\n", flips, missed);
+            printf("  %d flips, %d of them in fields nobody reads\n", flips, ignored);
 
         } catch (const Unsupported& u) {
             printf("%s: UNSUPPORTED %s %s\n", argv[a], u.reason.c_str(), u.file.c_str());

@@ -31,7 +31,7 @@ static bw_error error;
 
 static void must(int code) {
     if (code == BW_OK) return;
-    printf("%s%s%s%s\n", code == BW_UNSUPPORTED || code == BW_DAMAGED ? "UNSUPPORTED " : "", error.reason,
+    printf("\n%s%s%s%s\n", code == BW_UNSUPPORTED ? "UNSUPPORTED " : code == BW_DAMAGED ? "DAMAGED " : "", error.reason,
            *error.file ? " " : "", error.file);
     exit(code == BW_UNSUPPORTED || code == BW_DAMAGED ? 3 : code == BW_BAD_IDENTITY ? 2 : 1);
 }

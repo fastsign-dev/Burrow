@@ -33,7 +33,7 @@ make
 build/burrow_sign app.ipa signed.ipa cert.p12 PASSWORD cert.mobileprovision --check
 ```
 
-`make check` runs the tests. It makes its own fake certificate, so you don't need a real one.
+`make check` runs the tests. Those also need Python 3 and the `openssl` command. It makes its own fake certificate, so you don't need a real one.
 
 ## Put it in your app
 
@@ -58,7 +58,7 @@ On iOS, build everything in `src` and link it with OpenSSL's libcrypto. FastSign
 If an IPA is weird in a way Burrow isn't sure about, you get `BW_UNSUPPORTED` and the reason. It won't guess. FastSign
 uses [zsign](https://github.com/zhlynn/zsign) for those, and you probably want something like that too.
 
-A few things it never does: Watch apps, encrypted apps from the App Store, and anything over 4 GB.
+A few things it never does: Watch apps, encrypted apps from the App Store, and a single executable over 4 GB.
 
 ## Using it? Say so
 
@@ -68,4 +68,5 @@ open source too. And [say it's in there](NOTICE), somewhere people can find it.
 ## Thanks to
 
 [zsign](https://github.com/zhlynn/zsign). There's none of its code in here any more, but it's how I found out what a
-signature is supposed to look like, and the tests still compare the two.
+signature is supposed to look like. Burrow also puts things in the same places on purpose, so the tests can compare the
+two byte for byte.

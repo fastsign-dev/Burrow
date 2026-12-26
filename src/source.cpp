@@ -441,6 +441,7 @@ void Source::index(const std::string& path)
         if (folder) name.pop_back();
         if (name.empty() || (name != "Payload" && name.compare(0, 8, "Payload/"))) continue;
 
+        if (!validUTF8(name)) throw Unsupported("has a name that isn't UTF-8");
         size_t start = 0;
         for (;;) {
             size_t slash = name.find('/', start), stop = slash == std::string::npos ? name.size() : slash;
@@ -451,7 +452,6 @@ void Source::index(const std::string& path)
             start = slash + 1;
         }
         if (name.find('\\') != std::string::npos) throw Unsupported("has an unusual path", name);
-        if (!validUTF8(name)) throw Unsupported("has a name that isn't UTF-8", name);
         if (name.find_first_of("\n\r\t") != std::string::npos) throw Unsupported("has a line break or tab in its name", name);
         if (flags & 1) throw Unsupported("is encrypted", name);
         if (flags & 0x20) throw Unsupported("is patched data", name);
